@@ -307,6 +307,14 @@ migration notes.
 
 ### Fixed
 
+- **Lease lost during a slow rollout.** Updating `runway.dev/lease` waited for
+  the Cloud Run long-running operation to finish; while a revision rollout was
+  in progress, that LRO stayed pending until the revision became ready,
+  blocking background lease renewals and failing the first post-rollout step
+  whenever a rollout took longer than the 2-minute lease TTL. Lease updates
+  now confirm the annotation from the returned operation (or a live read)
+  without waiting for rollout reconciliation, and transient renewal errors
+  retry sooner.
 - **Lease lost after a long build.** A deploy kept the pre-build snapshot of
   an existing service or job and wrote its old `runway.dev/lease` annotation
   back during rollout; after a build longer than the 2-minute lease TTL, that
