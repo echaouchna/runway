@@ -2,10 +2,12 @@
 //! main service, else the first service, else the first job), so that runs
 //! that would interfere wait for each other. No lock file and no other
 //! resource: the lease is the annotation [`ANNOTATION_LEASE`]. Each update
-//! sends the resource's etag and counts only once its operation completes
-//! with the new lease on the resource (note that Cloud Run v2 does not
-//! always reject stale etags on masked updates, so concurrent acquisitions
-//! are also caught when the returned annotation differs or on renewal).
+//! sends the resource's etag and counts once accepted with the new lease on
+//! the resource (without waiting for an in-progress rollout LRO to finish
+//! reconciling, which would starve renewals during slow rollouts; note that
+//! Cloud Run v2 does not always reject stale etags on masked updates, so
+//! concurrent acquisitions are also caught when the returned annotation
+//! differs or on renewal).
 //!
 //! Deploys, canaries, traffic changes and teardowns take it exclusively;
 //! previews share it (they only add their own tag). A lease expires
@@ -14,10 +16,12 @@
 //! next change: see [`Held::check`].
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::gcp::{api_error, is_ambiguous, is_concurrency_conflict, is_not_found};
+use crate::gcp::{GaxError, api_error, is_ambiguous, is_concurrency_conflict, is_not_found};
 use crate::output::Progress;
-use google_cloud_lro::Poller;
+use google_cloud_gax::error::rpc::{Code, Status};
+use google_cloud_longrunning::model::{Operation, operation};
 use google_cloud_run_v2::client::{Jobs, Services};
+use google_cloud_run_v2::model::{Job, Service};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -227,6 +231,48 @@ pub struct Seen<'a> {
     pub labels: &'a HashMap<String, String>,
 }
 
+/// Outcome of inspecting an `update_service` / `update_job` LRO without
+/// waiting for an active revision rollout to finish reconciling.
+enum OpOutcome {
+    Annotations(HashMap<String, String>),
+    Verify,
+    Error(GaxError),
+}
+
+fn inspect_op<M: google_cloud_wkt::message::Message + Default>(
+    op: Operation,
+    annotations: impl Fn(&M) -> &HashMap<String, String>,
+    wanted: Option<&String>,
+) -> OpOutcome {
+    if let Some(operation::Result::Error(st)) = op.result {
+        let status = Status::default()
+            .set_code(Code::from(st.code))
+            .set_message(st.message);
+        return OpOutcome::Error(GaxError::service(status));
+    }
+    if op.done {
+        if let Some(operation::Result::Response(any)) = op.result
+            && let Ok(msg) = any.to_msg::<M>()
+        {
+            return OpOutcome::Annotations(annotations(&msg).clone());
+        }
+        return OpOutcome::Verify;
+    }
+    // Cloud Run v2 persists `annotations` synchronously before returning the
+    // LRO, while the LRO itself waits for any active revision rollout to finish
+    // reconciling. Waiting for `.poller().until_done()` would block renewals
+    // for the entire rollout and expire the lease on slow startups.
+    if let Some(meta) = op.metadata
+        && let Ok(msg) = meta.to_msg::<M>()
+    {
+        let got = annotations(&msg);
+        if got.get(ANNOTATION_LEASE) == wanted {
+            return OpOutcome::Annotations(got.clone());
+        }
+    }
+    OpOutcome::Verify
+}
+
 impl Target {
     pub fn name(&self) -> &str {
         match self {
@@ -238,15 +284,37 @@ impl Target {
         self.name().rsplit('/').next().unwrap_or(self.name())
     }
 
+    async fn read_annotations(
+        &self,
+    ) -> std::result::Result<Option<HashMap<String, String>>, GaxError> {
+        match self {
+            Target::Service { run, name } => match run.get_service().set_name(name).send().await {
+                Ok(s) => Ok(Some(s.annotations)),
+                Err(e) if absent(&e) => Ok(None),
+                Err(e) => Err(e),
+            },
+            Target::Job { jobs, name } => match jobs.get_job().set_name(name).send().await {
+                Ok(j) => Ok(Some(j.annotations)),
+                Err(e) if absent(&e) => Ok(None),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     /// Reads the lease, lets `change` decide, and writes its answer with the
-    /// etag of what was read. The write counts once its operation completed
-    /// and the resource carries the new lease; a concurrent write (or a lost
-    /// answer) makes it start over. `Ok(None)`: the holder does not exist.
+    /// etag of what was read. The write counts once accepted and the resource
+    /// carries the new lease (without waiting for an in-flight rollout LRO to
+    /// finish reconciling); a concurrent write (or a lost answer) makes it
+    /// start over. `Ok(None)`: the holder does not exist.
     pub async fn update<T>(
         &self,
         mut change: impl FnMut(Seen<'_>) -> Result<(Option<Lease>, T)>,
     ) -> Result<Option<T>> {
-        for _ in 0..8 {
+        for attempt in 0..8u32 {
+            if attempt > 0 {
+                let backoff = Duration::from_millis(50 * (1u64 << (attempt - 1).min(4)));
+                tokio::time::sleep(backoff).await;
+            }
             // Read, decide, and prepare the write.
             let (wanted, out, write) = match self {
                 Target::Service { run, name } => {
@@ -270,17 +338,19 @@ impl Target {
                         Some(v) => svc.annotations.insert(ANNOTATION_LEASE.into(), v.clone()),
                         None => svc.annotations.remove(ANNOTATION_LEASE),
                     };
-                    let res = run
+                    let outcome = match run
                         .update_service()
                         .set_service(svc)
                         .set_update_mask(
                             google_cloud_wkt::FieldMask::default().set_paths(["annotations"]),
                         )
-                        .poller()
-                        .until_done()
+                        .send()
                         .await
-                        .map(|s| s.annotations);
-                    (wanted, out, res)
+                    {
+                        Ok(op) => inspect_op::<Service>(op, |s| &s.annotations, wanted.as_ref()),
+                        Err(e) => OpOutcome::Error(e),
+                    };
+                    (wanted, out, outcome)
                 }
                 Target::Job { jobs, name } => {
                     let job = match jobs.get_job().set_name(name).send().await {
@@ -303,27 +373,39 @@ impl Target {
                         Some(v) => job.annotations.insert(ANNOTATION_LEASE.into(), v.clone()),
                         None => job.annotations.remove(ANNOTATION_LEASE),
                     };
-                    let res = jobs
-                        .update_job()
-                        .set_job(job)
-                        .poller()
-                        .until_done()
-                        .await
-                        .map(|j| j.annotations);
-                    (wanted, out, res)
+                    let outcome = match jobs.update_job().set_job(job).send().await {
+                        Ok(op) => inspect_op::<Job>(op, |j| &j.annotations, wanted.as_ref()),
+                        Err(e) => OpOutcome::Error(e),
+                    };
+                    (wanted, out, outcome)
                 }
             };
             match write {
                 // Done, and the resource says what was written.
-                Ok(annotations) if annotations.get(ANNOTATION_LEASE) == wanted.as_ref() => {
+                OpOutcome::Annotations(annotations)
+                    if annotations.get(ANNOTATION_LEASE) == wanted.as_ref() =>
+                {
                     return Ok(Some(out));
                 }
                 // Done, but something else is there: read again.
-                Ok(_) => continue,
+                OpOutcome::Annotations(_) => continue,
+                // In-progress LRO without matching metadata: verify against the
+                // live resource without blocking on rollout reconciliation.
+                OpOutcome::Verify => match self.read_annotations().await {
+                    Ok(Some(annotations))
+                        if annotations.get(ANNOTATION_LEASE) == wanted.as_ref() =>
+                    {
+                        return Ok(Some(out));
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => return Ok(None),
+                    Err(e) if is_ambiguous(&e) => continue,
+                    Err(e) => return Err(api_error(e, &format!("reading {}", self.short()))),
+                },
                 // Someone wrote in between, or the answer was lost: the next
                 // read says where things stand.
-                Err(e) if is_concurrency_conflict(&e) || is_ambiguous(&e) => continue,
-                Err(e) => {
+                OpOutcome::Error(e) if is_concurrency_conflict(&e) || is_ambiguous(&e) => continue,
+                OpOutcome::Error(e) => {
                     return Err(
                         api_error(e, &format!("updating the lease on {}", self.short()))
                             .hint("nothing was changed by this run; re-run it"),
@@ -797,43 +879,59 @@ fn spawn_renewal(target: Target, guard: &Guard) -> tokio::task::JoinHandle<()> {
         guard.renew_every,
     );
     tokio::spawn(async move {
+        let mut delay = every;
         loop {
-            tokio::time::sleep(every).await;
+            tokio::time::sleep(delay).await;
             // Held across the whole read-modify-write so a rollout or
             // annotation update cannot interleave and lose its annotations.
             let _writing = state.write.lock().await;
-            let now = Timestamp::now();
-            let me = Holder {
-                id: id.clone(),
-                mode,
-                by: by.clone(),
-                since,
-                until: now + ttl(),
-            };
             let res = target
-                .update(|seen| match seen.lease.holder(&id, now) {
-                    Some(_) => Ok((Some(seen.lease.with(me.clone(), now)), true)),
-                    None => Ok((None, false)),
+                .update(|seen| {
+                    let now = Timestamp::now();
+                    match seen.lease.holder(&id, now) {
+                        Some(_) => {
+                            let me = Holder {
+                                id: id.clone(),
+                                mode,
+                                by: by.clone(),
+                                since,
+                                until: now + ttl(),
+                            };
+                            let until = me.until;
+                            Ok((Some(seen.lease.with(me, now)), Some(until)))
+                        }
+                        None => Ok((None, None)),
+                    }
                 })
                 .await;
             match res {
                 // Renewed.
-                Ok(Some(true)) => {
-                    *state.until.lock().expect("not poisoned") = me.until;
+                Ok(Some(Some(until))) => {
+                    *state.until.lock().expect("not poisoned") = until;
                     state.pending.store(false, Ordering::SeqCst);
+                    delay = every;
                 }
                 // The holder exists without this run's entry: lost. (A
                 // holder this run creates carries its lease, so a pending run
                 // seeing it without its entry means another run created it.)
-                Ok(Some(false)) => {
+                Ok(Some(None)) => {
                     state.lost.store(true, Ordering::SeqCst);
                     return;
                 }
                 // Not created yet.
-                Ok(None) => {}
-                // Not renewed this time: `Held::check` stops the run once
-                // the lease could have expired.
-                Err(_) => {}
+                Ok(None) => {
+                    delay = every;
+                }
+                // Not renewed this time: retry sooner; `Held::check` stops the
+                // run once the lease could have expired.
+                Err(e) => {
+                    tracing::debug!(
+                        target = %state.target,
+                        error = %e.message,
+                        "lease renewal failed; retrying"
+                    );
+                    delay = every.min(Duration::from_secs(5));
+                }
             }
         }
     })

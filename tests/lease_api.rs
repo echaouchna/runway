@@ -27,6 +27,10 @@ struct Fake {
     /// When true, PATCH does not reject stale etags (to test writes that
     /// rely on a fresh read rather than etag rejection).
     ignore_etag: Arc<AtomicBool>,
+    /// Simulates Cloud Run v2 during an active revision rollout: PATCH
+    /// persists annotations immediately and returns an in-progress LRO
+    /// (`done: false`) with `metadata` (1) or without `metadata` (2).
+    pending_lro: Arc<AtomicUsize>,
     /// Signaled after each committed write so tests wait deterministically.
     wrote: Arc<Notify>,
 }
@@ -39,6 +43,7 @@ impl Fake {
             conflicts: Default::default(),
             failures: Default::default(),
             ignore_etag: Default::default(),
+            pending_lro: Default::default(),
             wrote: Arc::new(Notify::new()),
         }
     }
@@ -106,9 +111,23 @@ impl Respond for Fake {
                 let mut done = svc.clone();
                 done["@type"] = json!("type.googleapis.com/google.cloud.run.v2.Service");
                 self.wrote.notify_waiters();
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "name": "projects/p/locations/l/operations/op", "done": true, "response": done
-                }))
+                match self.pending_lro.load(Ordering::SeqCst) {
+                    1 => {
+                        done["reconciling"] = json!(true);
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "name": "projects/p/locations/l/operations/op",
+                            "done": false,
+                            "metadata": done
+                        }))
+                    }
+                    2 => ResponseTemplate::new(200).set_body_json(json!({
+                        "name": "projects/p/locations/l/operations/op",
+                        "done": false
+                    })),
+                    _ => ResponseTemplate::new(200).set_body_json(json!({
+                        "name": "projects/p/locations/l/operations/op", "done": true, "response": done
+                    })),
+                }
             }
             _ => ResponseTemplate::new(405),
         }
@@ -666,4 +685,41 @@ async fn holder_writes_serialize_with_renewal_and_keep_renewed_lease() {
 
     peer.release(&Progress::silent()).await;
     g.release(&Progress::silent()).await;
+}
+
+#[tokio::test]
+async fn lease_renews_while_rollout_lro_stays_in_progress() {
+    // Mode 1: PATCH returns `done: false` with `metadata` (real Cloud Run v2
+    // during an active revision rollout). Mode 2: `done: false` without
+    // `metadata` (falls back to reading the live service). Neither mounts an
+    // operations endpoint, so polling the LRO would fail.
+    for mode in [1usize, 2] {
+        let fake = Fake::new(Some(service(owned(), json!({}))));
+        fake.pending_lro.store(mode, Ordering::SeqCst);
+        let (_s, t) = target(&fake).await;
+        let fast = Wait {
+            renew: Duration::from_millis(25),
+            ..no_wait()
+        };
+        let g = take(&t, Mode::Shared, fast).await.unwrap();
+        let initial_until = fake.lease().holders[0].until;
+
+        // Wait for two background renewals while every PATCH returns `done: false`.
+        let w1 = fake.writes.load(Ordering::SeqCst);
+        fake.wait_write(w1).await;
+        let after_first = fake.lease().holders[0].until;
+        assert!(after_first > initial_until, "mode {mode}: first renewal");
+
+        let w2 = fake.writes.load(Ordering::SeqCst);
+        fake.wait_write(w2).await;
+        let after_second = fake.lease().holders[0].until;
+        assert!(after_second > after_first, "mode {mode}: second renewal");
+        assert!(g.held().check().is_ok(), "mode {mode}: lease stays held");
+
+        g.release(&Progress::silent()).await;
+        assert!(
+            fake.lease().holders.is_empty(),
+            "mode {mode}: released cleanly"
+        );
+    }
 }
