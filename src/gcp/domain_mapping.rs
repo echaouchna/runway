@@ -58,18 +58,26 @@ impl DomainMappings<'_> {
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let text = resp.text().await.unwrap_or_default();
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status.is_success() {
             return Ok(Some(body));
         }
-        let message = body["error"]["message"].as_str().unwrap_or("").to_string();
+        let message = body["error"]["message"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| text.chars().take(300).collect());
         let kind = match status.as_u16() {
             401 | 403 => ErrorKind::Prerequisite,
             409 => ErrorKind::Conflict,
             _ => ErrorKind::Deploy,
         };
         let mut err = Error::new(kind, format!("{what}: HTTP {status}: {message}"));
-        if message.contains("verif") {
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            err = err.permanent();
+        }
+        if message.to_ascii_lowercase().contains("verif") {
             err = err.hint(
                 "verify the domain first (https://search.google.com/search-console), with the deploying account as an owner",
             );

@@ -63,16 +63,19 @@ pub async fn run(ctx: &Context, args: TrafficArgs) -> Result<()> {
     };
     let mut all = Vec::new();
     let mut promoted = false;
+    let mut removed_any = false;
     let mut failed = None;
     let held = lease.held();
+    let basis = crate::commands::preview_basis(&resolved);
     for d in &services {
         if let Err(e) = held.check() {
             failed = Some(e);
             break;
         }
-        match one_service(ctx, &args, d, &rec, several).await {
+        match one_service(ctx, &args, d, &rec, several, &basis, &held).await {
             Ok((done, lines)) => {
                 promoted |= done.is_some();
+                removed_any |= done.is_some();
                 all.push((d, lines));
             }
             Err(e) => {
@@ -83,6 +86,13 @@ pub async fn run(ctx: &Context, args: TrafficArgs) -> Result<()> {
     }
     lease.release(&ctx.progress).await;
     if let Some(e) = failed {
+        if !all.is_empty() && changes {
+            let done_names: Vec<&str> = all.iter().map(|(d, _)| d.service_id.as_str()).collect();
+            ctx.progress.warn(format!(
+                "traffic was already updated on {} before this failure",
+                done_names.join(", ")
+            ));
+        }
         return Err(e);
     }
     if args.promote && !promoted {
@@ -90,7 +100,16 @@ pub async fn run(ctx: &Context, args: TrafficArgs) -> Result<()> {
             ErrorKind::NotFound,
             "no service has a canary revision (tag `canary`)",
         )
-        .hint("deploy one with `runway deploy --stage <stage> --traffic 10`"));
+        .hint(format!(
+            "deploy one with `runway deploy --stage {} --traffic 10`",
+            args.stage.stage
+        )));
+    }
+    if !args.remove_tag.is_empty() && !removed_any {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!("no service has tag {}", args.remove_tag.join(", ")),
+        ));
     }
     match (ctx.output, several) {
         (OutputFormat::Json, false) => print_json(&all[0].1),
@@ -111,13 +130,16 @@ pub async fn run(ctx: &Context, args: TrafficArgs) -> Result<()> {
     Ok(())
 }
 
-/// The traffic change on one service; `None` when `--promote` found no canary.
+/// The traffic change on one service; `None` when `--promote` found no canary
+/// or `--remove-tag` matched none on this service (in a multi-service stage).
 async fn one_service(
     ctx: &Context,
     args: &TrafficArgs,
     d: &Deployment,
     rec: &Reconciler<'_>,
     several: bool,
+    basis: &str,
+    held: &crate::lease::Held,
 ) -> Result<(Option<()>, Vec<run::TrafficLine>)> {
     let name = d.service_name();
     let svc = rec
@@ -141,31 +163,47 @@ async fn one_service(
                     ErrorKind::NotFound,
                     "there is no canary revision (tag `canary`)",
                 )
-                .hint("deploy one with `runway deploy --stage <stage> --traffic 10`"));
+                .hint(format!(
+                    "deploy one with `runway deploy --stage {} --traffic 10`",
+                    d.stage
+                )));
             }
         }
     } else if !args.set.is_empty() {
         let mut split = Vec::new();
         for s in &args.set {
-            split.push(parse_split(&cur, s, &d.service_id)?);
+            split.push(parse_split(&cur, s, basis)?);
         }
         Some(traffic::split(&cur, &split).map_err(|e| Error::config(format!("--set: {e}")))?)
     } else if !args.remove_tag.is_empty() {
         let mut entries = cur.entries.clone();
+        let mut matched = false;
         for raw in &args.remove_tag {
-            let tag = existing_tag(&cur, raw, &d.service_id).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::NotFound,
-                    format!("{} has no tag `{raw}`", d.service_id),
-                )
-            })?;
-            entries = traffic::remove_tag(
-                &Current {
-                    entries,
-                    latest_ready: cur.latest_ready.clone(),
-                },
-                &tag,
-            );
+            match existing_tag(&cur, raw, basis) {
+                Some(tag) => {
+                    matched = true;
+                    entries = traffic::remove_tag(
+                        &Current {
+                            entries,
+                            latest_ready: cur.latest_ready.clone(),
+                        },
+                        &tag,
+                    );
+                }
+                None if several => {
+                    ctx.progress
+                        .info(format!("{} has no tag `{raw}`", d.service_id));
+                }
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::NotFound,
+                        format!("{} has no tag `{raw}`", d.service_id),
+                    ));
+                }
+            }
+        }
+        if !matched {
+            return Ok((None, run::status(&svc, &d.app, &d.stage).traffic));
         }
         Some(entries)
     } else {
@@ -176,7 +214,7 @@ async fn one_service(
         Some(entries) if traffic::flat(&entries) != traffic::flat(&cur.entries) => {
             ctx.progress
                 .step(format!("Updating traffic of {}", d.service_id));
-            update_traffic(rec, &svc, &entries).await?
+            update_traffic_held(rec, &svc, &entries, held).await?
         }
         Some(_) => {
             ctx.progress.info("traffic is already as requested");
@@ -219,26 +257,61 @@ pub async fn update_traffic(
     svc: &Service,
     entries: &[Entry],
 ) -> Result<Service> {
-    let op = rec
-        .run
-        .update_service()
-        .set_service(run::with_traffic(svc, entries))
-        .set_update_mask(google_cloud_wkt::FieldMask::default().set_paths(["traffic"]))
-        .send()
-        .await
-        .map_err(|e| {
-            api_error(e, "updating the traffic split")
-                .hint("the deploying principal needs run.services.update")
-        })?;
-    rec.wait_ready(
-        &svc.name,
-        &Applied {
-            change: ServiceChange::Updated,
-            operation: Some(op.name),
-            target_generation: svc.generation + 1,
-        },
-    )
-    .await
+    update_traffic_held(rec, svc, entries, &crate::lease::Held::none()).await
+}
+
+/// Like [`update_traffic`], serializing the write with background lease renewal
+/// and retrying optimistic-concurrency conflicts on a fresh read.
+pub async fn update_traffic_held(
+    rec: &Reconciler<'_>,
+    svc: &Service,
+    entries: &[Entry],
+    held: &crate::lease::Held,
+) -> Result<Service> {
+    for attempt in 1..=4 {
+        let (op_name, target_gen) = {
+            let _writing = held.writing(&svc.name).await;
+            held.check()?;
+            let live = if attempt == 1 {
+                svc.clone()
+            } else {
+                rec.get(&svc.name)
+                    .await?
+                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "service disappeared"))?
+            };
+            held.verify_on(&svc.name, &live.annotations)?;
+            match rec
+                .run
+                .update_service()
+                .set_service(run::with_traffic(&live, entries))
+                .set_update_mask(google_cloud_wkt::FieldMask::default().set_paths(["traffic"]))
+                .send()
+                .await
+            {
+                Ok(op) => (op.name, live.generation + 1),
+                Err(e) if crate::gcp::is_concurrency_conflict(&e) && attempt < 4 => {
+                    let wait = std::time::Duration::from_millis(200 * (1u64 << (attempt - 1)));
+                    crate::poll::sleep_or_cancel(wait, "retrying traffic update").await?;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(api_error(e, "updating the traffic split")
+                        .hint("the deploying principal needs run.services.update"));
+                }
+            }
+        };
+        return rec
+            .wait_ready_service_only(
+                &svc.name,
+                &Applied {
+                    change: ServiceChange::Updated,
+                    operation: Some(op_name),
+                    target_generation: target_gen,
+                },
+            )
+            .await;
+    }
+    unreachable!("loop returns")
 }
 
 /// Result of `undeploy --preview NAME` (text or JSON).
@@ -271,11 +344,14 @@ pub fn preview_removal(cur: &Current, service_id: &str, raw: &str, apply: bool) 
 
 /// `undeploy --preview NAME`: removes the preview's tag (its URL). The
 /// revision itself is left to Cloud Run's revision garbage collection.
+#[allow(clippy::too_many_arguments)]
 pub async fn remove_preview(
     ctx: &Context,
     d: &Deployment,
     rec: &Reconciler<'_>,
     raw: &str,
+    basis: &str,
+    held: &crate::lease::Held,
     apply: bool,
     json: bool,
 ) -> Result<PreviewRemoval> {
@@ -285,7 +361,17 @@ pub async fn remove_preview(
         .ok_or_else(|| not_deployed(&d.service_id, &d.stage))?;
     check_ownership(&svc, &d.app, &d.stage, false)?;
     let cur = run::current_traffic(&svc);
-    let report = preview_removal(&cur, &d.service_id, raw, apply);
+    let report = preview_removal(&cur, basis, raw, apply);
+    if report.tag.as_deref() == Some(traffic::CANARY_TAG) {
+        return Err(Error::config(format!(
+            "`{}` is a canary tag, not a preview",
+            traffic::CANARY_TAG
+        ))
+        .hint(format!(
+            "promote it with `runway traffic --stage {} --promote` or shift traffic with `runway traffic --stage {} --set ...`",
+            d.stage, d.stage
+        )));
+    }
     if report.action == "removed"
         && let Some(tag) = &report.tag
     {
@@ -293,7 +379,7 @@ pub async fn remove_preview(
             .step(format!("Removing preview `{tag}` from {}", d.service_id));
         // On failure the error is the single result (printed by main, as
         // JSON with `-o json`).
-        update_traffic(rec, &svc, &traffic::remove_tag(&cur, tag)).await?;
+        update_traffic_held(rec, &svc, &traffic::remove_tag(&cur, tag), held).await?;
     }
     match ctx.output {
         OutputFormat::Json if json => print_json(&report),

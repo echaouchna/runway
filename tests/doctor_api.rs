@@ -27,7 +27,7 @@ provider:
   artifact_repository: apps
   create_build_resources: {create}
   source_bucket: my-source-bucket
-  build_service_account: build@my-gcp-project.iam.gserviceaccount.com
+  build_service_account: builder@my-gcp-project.iam.gserviceaccount.com
 service:
   source: .
   service_account: runtime@my-gcp-project.iam.gserviceaccount.com

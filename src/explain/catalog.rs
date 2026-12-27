@@ -227,9 +227,11 @@ pub fn find(input: &str) -> Option<&'static Entry> {
     let input = input.trim().trim_matches('`');
     if input.starts_with(':') || input.contains(' ') || !input.contains(['.', '_']) {
         let lower = input.to_ascii_lowercase();
+        let colon = format!(":{lower}");
         if let Some(t) = catalog().iter().find(|e| {
             e.is_topic()
                 && (e.path == input
+                    || e.path.eq_ignore_ascii_case(&colon)
                     || e.title.as_deref().map(str::to_ascii_lowercase) == Some(lower.clone()))
         }) {
             return Some(t);
@@ -286,21 +288,42 @@ pub fn find(input: &str) -> Option<&'static Entry> {
                 .chain(rest.iter().copied())
                 .map(String::from)
                 .collect(),
+            ["workflow_defaults", rest @ ..] if !rest.is_empty() => ["workflows", "<name>"]
+                .into_iter()
+                .chain(rest.iter().copied())
+                .map(String::from)
+                .collect(),
+            ["workflows", _, "identity", rest @ ..] if !rest.is_empty() => ["service", "identity"]
+                .into_iter()
+                .chain(rest.iter().copied())
+                .map(String::from)
+                .collect(),
+            // Map-entry paths such as `service.env.PORT`, `provider.tags.123/k`,
+            // `service.tags.123/k`, `workflows.nightly.env.FOO` fall back to
+            // their enclosing map key when no deeper schema key exists.
+            ["service", "env", _] => vec!["service".into(), "env".into()],
+            ["service", "tags", _] => vec!["service".into(), "tags".into()],
+            ["provider", "tags", _] => vec!["provider".into(), "tags".into()],
+            ["workflows", name, "env", _] => {
+                vec!["workflows".into(), (*name).into(), "env".into()]
+            }
             _ => return None,
         };
     }
     None
 }
 
-/// Keys close to `input`, for "did you mean".
+/// Keys (and topics) close to `input`, for "did you mean".
 pub fn suggest(input: &str) -> Vec<&'static str> {
     let last = input.rsplit('.').next().unwrap_or(input);
     let mut scored: Vec<(usize, &'static str)> = catalog()
         .iter()
-        .filter(|e| !e.is_topic())
         .map(|e| {
-            let d = distance(input, &e.path).min(distance(last, e.name()) + 1);
-            (d, e.path.as_str())
+            let bare = e.path.strip_prefix(':').unwrap_or(&e.path);
+            let d = distance(input, &e.path)
+                .min(distance(input, bare))
+                .min(distance(last, e.name()) + 1);
+            (d, bare)
         })
         .filter(|(d, _)| *d <= 2.max(last.len() / 3))
         .collect();
@@ -380,7 +403,15 @@ mod tests {
         assert_eq!(path("stages.prod"), Some("stages.<name>"));
         assert_eq!(path("schedules.nightly.job"), Some("schedules.<name>.job"));
         assert_eq!(path(":layers"), Some(":layers"));
+        assert_eq!(path("layers"), Some(":layers"));
+        assert_eq!(path("start"), Some(":start"));
+        assert_eq!(path("names"), Some(":names"));
         assert_eq!(path("variables"), Some(":variables"));
+        assert_eq!(path("service.env.PORT"), Some("service.env"));
+        assert_eq!(
+            path("workflows.etl.identity.roles"),
+            Some("workflows.<name>.identity.roles")
+        );
         assert_eq!(path("service.memroy"), None);
         assert!(suggest("service.memroy").contains(&"service.memory"));
         assert!(suggest("max_instance").contains(&"service.max_instances"));

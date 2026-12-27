@@ -2479,25 +2479,28 @@ fn a_stage_overrides_workflow_keys_and_can_drop_one() {
     );
     let (_d, cfg) = load_with_files(&yaml, &[("workflows/nightly.yaml", NIGHTLY)]);
     let e = resolve_err(&cfg, "dev");
-    assert!(has_error(&e, "workflows.x.source", "required"), "{e:#?}");
+    assert!(
+        has_error(&e, "stages.dev.workflows.x.source", "required"),
+        "{e:#?}"
+    );
 }
 
 #[test]
 fn an_own_account_is_not_created_unless_asked() {
     let yaml = WORKFLOWS.replace(
         "    description: Nightly export\n",
-        "    description: Nightly export\n    service_account: etl@my-gcp-project.iam.gserviceaccount.com\n",
+        "    description: Nightly export\n    service_account: etl-runner@my-gcp-project.iam.gserviceaccount.com\n",
     );
     let (_d, cfg) = load_with_files(&yaml, &[("workflows/nightly.yaml", NIGHTLY)]);
     let w = &resolve_ok(&cfg, "prod").workflows[0];
     assert_eq!(
         w.service_account,
-        "etl@my-gcp-project.iam.gserviceaccount.com"
+        "etl-runner@my-gcp-project.iam.gserviceaccount.com"
     );
     assert!(!w.identity.create);
     let yaml = yaml.replace(
-        "    service_account: etl@",
-        "    identity: {create: true, roles: [{role: roles/bigquery.jobUser, project: my-gcp-project}]}\n    service_account: etl@",
+        "    service_account: etl-runner@",
+        "    identity: {create: true, roles: [{role: roles/bigquery.jobUser, project: my-gcp-project}]}\n    service_account: etl-runner@",
     );
     let (_d, cfg) = load_with_files(&yaml, &[("workflows/nightly.yaml", NIGHTLY)]);
     let w = &resolve_ok(&cfg, "prod").workflows[0];
@@ -2674,5 +2677,158 @@ fn invokers_warn_when_public_or_listed_twice() {
         r.warnings
             .iter()
             .any(|w| w.path == "service.invokers" && w.message.contains("public"))
+    );
+}
+
+#[test]
+fn stage_service_null_leaves_empty_stage_as_config_error() {
+    let yaml = FULL.replace("      max_instances: 2\n", "    service: null\n");
+    // Drop the nested `service:` header on dev so `stages.dev.service: null` removes it.
+    let yaml = yaml.replace(
+        "  dev:\n    service:\n    service: null\n",
+        "  dev:\n    service: null\n",
+    );
+    let (_d, cfg) = load_str(&yaml);
+    let errors = resolve_err(&cfg, "dev");
+    assert!(
+        has_error(&errors, "stages.dev", "has no services or jobs"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn nullable_stage_overrides_clear_inherited_settings() {
+    let yaml = r#"
+version: 1
+app: api
+provider:
+  project: my-gcp-project
+  region: europe-west1
+  artifact_repository: apps
+  source_bucket: src
+  build_service_account: builder@my-gcp-project.iam.gserviceaccount.com
+vars:
+  FOO: bar
+  KEEP: yes
+service:
+  source: .
+  dockerfile: Dockerfile
+  service_account: runtime@my-gcp-project.iam.gserviceaccount.com
+  invokers: [user:ops@example.com]
+  vpc:
+    network: default
+    subnet: default
+  custom_audiences: [https://api.example.com]
+stages:
+  dev:
+    vars:
+      FOO: null
+    service:
+      builder: gcr.io/buildpacks/builder:latest
+      rebuild: always
+      invokers: null
+      vpc: null
+      custom_audiences: null
+"#;
+    let (_d, cfg) = load_str(yaml);
+    let r = resolve_ok(&cfg, "dev");
+    let d = r.first();
+    assert!(d.service.invokers.is_empty());
+    assert!(d.service.vpc.is_none());
+    assert!(d.service.custom_audiences.is_empty());
+    match &d.artifact {
+        Artifact::Build(b) => {
+            assert!(matches!(b.strategy, BuildStrategy::Buildpacks { .. }));
+            assert!(b.rebuild_always);
+        }
+        other => panic!("expected build artifact, got {other:?}"),
+    }
+}
+
+#[test]
+fn file_secret_can_share_name_with_env_and_volume_collision_fails() {
+    let yaml = r#"
+version: 1
+app: api
+provider:
+  project: my-gcp-project
+  region: europe-west1
+  artifact_repository: apps
+  source_bucket: src
+  build_service_account: builder@my-gcp-project.iam.gserviceaccount.com
+service:
+  image: europe-west1-docker.pkg.dev/my-gcp-project/apps/api:1
+  service_account: runtime@my-gcp-project.iam.gserviceaccount.com
+  env:
+    TLS_CERT: /etc/certs/tls.crt
+  secrets:
+    TLS_CERT:
+      secret: tls-cert
+      path: /etc/certs/tls.crt
+stages: {dev: {}}
+"#;
+    let (_d, cfg) = load_str(yaml);
+    resolve_ok(&cfg, "dev");
+
+    // Two file secrets whose volume names collide (e.g. `foo-bar` vs `foo_bar`).
+    let colliding = yaml.replace(
+        "      path: /etc/certs/tls.crt\n",
+        "      path: /etc/certs/tls.crt\n    TLS-CERT:\n      secret: tls-cert-2\n      path: /etc/certs2/tls.crt\n",
+    );
+    let (_d, cfg) = load_str(&colliding);
+    let errors = resolve_err(&cfg, "dev");
+    assert!(
+        has_error(
+            &errors,
+            "service.secrets.TLS_CERT",
+            "collides with `TLS-CERT` on Cloud Run volume name"
+        ),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn workflow_comments_are_ignored_and_unknown_ref_suggests_runway_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+    std::fs::write(
+        dir.path().join("etl.yaml"),
+        "# comment mentioning ${runway.services.ghost.url}\nmain:\n  steps:\n    - ok:\n        return: ${runway.bogus}\n",
+    )
+    .unwrap();
+    let cfg_path = dir.path().join("runway.yaml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+version: 1
+app: api
+provider:
+  project: my-gcp-project
+  region: europe-west1
+  artifact_repository: apps
+  source_bucket: src
+  build_service_account: builder@my-gcp-project.iam.gserviceaccount.com
+service:
+  image: europe-west1-docker.pkg.dev/my-gcp-project/apps/api:1
+  service_account: runtime@my-gcp-project.iam.gserviceaccount.com
+workflows:
+  etl:
+    source: etl.yaml
+    service_account: wf-runner@my-gcp-project.iam.gserviceaccount.com
+stages: {dev: {}}
+"#,
+    )
+    .unwrap();
+    let cfg = load(&cfg_path).unwrap();
+    let errors = resolve_err(&cfg, "dev");
+    assert!(
+        !errors.iter().any(|e| e.message.contains("ghost")),
+        "commented reference should be ignored: {errors:#?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("${runway.project}")),
+        "hint should suggest ${{runway.…}}: {errors:#?}"
     );
 }

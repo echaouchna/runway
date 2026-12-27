@@ -88,20 +88,18 @@ async fn planned_decision(
     }
 }
 
-/// Each build owner's resolution (by build key), as `deploy` makes it
-/// without a release flag; `readers = None`: offline. A promotion that
-/// would fail is shown with the reason the deploy stops.
+/// Each build owner's resolution (by build key), as `deploy` makes it;
+/// `readers = None`: offline. A promotion that would fail is shown with the
+/// reason the deploy stops.
 async fn plan_resolutions(
     cfg: &crate::config::LoadedConfig,
     owners: &[&Deployment],
     readers: Option<&crate::commands::release::Readers<'_>>,
     resolver: Option<&dyn DigestResolver>,
     ours: Option<&crate::source::Source>,
+    version: Option<(crate::build::release::ReleaseKind, &str)>,
 ) -> Result<Vec<(String, Resolution)>> {
-    let req = Request {
-        version: None,
-        ours,
-    };
+    let req = Request { version, ours };
     let mut out: Vec<(String, Resolution)> = Vec::new();
     for o in owners {
         let Some(k) = o.build_key() else { continue };
@@ -725,11 +723,17 @@ pub async fn compute(
     };
     let mut access = access;
     access.iap = d.service.iap.enabled;
-    let exact = remote.is_some()
+    let mut exact = remote.is_some()
         && steps.iter().all(|s| s.state != StepState::Unknown)
         && decision.image.is_exact()
         && access.current_public.is_some()
         && action != ServiceAction::Conflict;
+    if d.service
+        .all_secrets()
+        .any(|s| s.pin_latest && s.version == "latest")
+    {
+        exact = false;
+    }
     Ok((
         Plan {
             app: d.app.clone(),
@@ -772,19 +776,36 @@ pub(crate) fn is_single(r: &Resolved) -> bool {
 }
 
 pub async fn run(ctx: &Context, args: PlanArgs) -> Result<()> {
+    let cfg = crate::config::load(&ctx.config)?;
+    let flag = match (args.tag, args.tag_rc) {
+        (true, _) => Some(crate::config::ReleaseFlag::Tag),
+        (_, true) => Some(crate::config::ReleaseFlag::TagRc),
+        _ => None,
+    };
+    let stage = crate::commands::deploy::deploy_stage(&cfg, args.stage.stage.as_deref(), flag)?;
     let resolved = load(
         ctx,
-        &args.stage.stage,
+        &stage,
         &overrides(args.image.clone(), &args.stage.only),
     )?;
-    resolved.select(&args.stage.only)?;
+    let selected = resolved.select(&args.stage.only)?;
+    let version = plan_release_version(ctx, args.tag, args.tag_rc, &selected)?;
+    let ver_ref = version.as_ref().map(|(k, v)| (*k, v.as_str()));
     let mode = crate::commands::traffic_mode(
         args.preview.as_deref(),
         args.traffic,
         &crate::commands::preview_basis(&resolved),
     )?;
     if !is_single(&resolved) {
-        let plan = stack_plan(ctx, &resolved, &args.stage.only, &mode, args.offline).await?;
+        let plan = stack_plan(
+            ctx,
+            &resolved,
+            &args.stage.only,
+            &mode,
+            args.offline,
+            ver_ref,
+        )
+        .await?;
         match ctx.output {
             OutputFormat::Json => print_json(&plan),
             OutputFormat::Text => print!("{}", render_stack_text(&plan)),
@@ -792,10 +813,10 @@ pub async fn run(ctx: &Context, args: PlanArgs) -> Result<()> {
         return Ok(());
     }
     let d = resolved.first();
-    let cfg = crate::config::load(&ctx.config)?;
     let ours = crate::source::current(&crate::commands::config_dir(ctx));
     let (mut plan, _) = if args.offline {
-        let resolved_images = plan_resolutions(&cfg, &[d], None, None, ours.as_ref()).await?;
+        let resolved_images =
+            plan_resolutions(&cfg, &[d], None, None, ours.as_ref(), ver_ref).await?;
         let (mut plan, dec) = compute(
             d,
             None,
@@ -836,8 +857,16 @@ pub async fn run(ctx: &Context, args: PlanArgs) -> Result<()> {
             revisions: &revisions,
             jobs: &jobs,
         };
-        let resolved_images =
-            plan_resolutions(&cfg, &[d], Some(&readers), Some(&registry), ours.as_ref()).await?;
+        let resolved_images = plan_resolutions(
+            &cfg,
+            &[d],
+            Some(&readers),
+            Some(&registry),
+            ours.as_ref(),
+            ver_ref,
+        )
+        .await?;
+        let resolution = resolution_of(&resolved_images, d);
         let (mut plan, dec) = compute(
             d,
             Some(Remote {
@@ -849,26 +878,50 @@ pub async fn run(ctx: &Context, args: PlanArgs) -> Result<()> {
             &mode,
             &ctx.progress,
             None,
-            resolution_of(&resolved_images, d),
+            resolution,
         )
         .await?;
         plan.notes.extend(version_notes);
         // Who holds the stage, and the commit that serves.
-        if let Ok(svc) = run.get_service().set_name(d.service_name()).send().await
-            && run::ownership(&svc, &d.app, &d.stage) == Ownership::Owned
-        {
-            for l in crate::lease::status(&svc.annotations) {
+        let planned_commit = resolution.map(|r| &r.commit);
+        match run.get_service().set_name(d.service_name()).send().await {
+            Ok(svc) if run::ownership(&svc, &d.app, &d.stage) == Ownership::Owned => {
+                for l in crate::lease::status(&svc.annotations) {
+                    plan.notes
+                        .push(format!("the stage is busy: {l}; deploy waits for it"));
+                }
+                let live = crate::source::Source::decode(
+                    svc.annotations
+                        .get(crate::source::ANNOTATION_SOURCE)
+                        .map(String::as_str),
+                );
                 plan.notes
-                    .push(format!("the stage is busy: {l}; deploy waits for it"));
+                    .extend(source_note(ctx, &mode, live.as_ref(), planned_commit));
             }
-            let live = crate::source::Source::decode(
-                svc.annotations
-                    .get(crate::source::ANNOTATION_SOURCE)
-                    .map(String::as_str),
-            );
-            plan.notes.extend(source_note(ctx, &mode, live.as_ref()));
-        } else {
-            plan.notes.extend(source_note(ctx, &mode, None));
+            Err(e) if crate::gcp::is_not_found(&e) => {
+                plan.notes
+                    .extend(source_note(ctx, &mode, None, planned_commit));
+            }
+            _ => {}
+        }
+        if mode == crate::traffic::Mode::Full {
+            match crate::commands::undeploy::orphan_workloads(&resolved, &run, &jobs).await {
+                Ok(orphans) => {
+                    for o in orphans {
+                        plan.notes.push(format!(
+                            "{} {} is no longer in runway.yaml; remove it with `runway undeploy --stage {} --orphans`",
+                            if o.is_job() { "job" } else { "service" },
+                            o.service_id,
+                            d.stage
+                        ));
+                    }
+                }
+                Err(e) if e.kind == crate::error::ErrorKind::Prerequisite => {}
+                Err(e) => plan.notes.push(format!(
+                    "could not check for orphan services or jobs ({})",
+                    e.message
+                )),
+            }
         }
         (plan, dec)
     };
@@ -881,17 +934,28 @@ pub async fn run(ctx: &Context, args: PlanArgs) -> Result<()> {
 }
 
 /// The commit a deploy in `mode` would come from, against the one that
-/// serves (previews do not change what serves).
+/// serves (previews do not change what serves). For promoted stages, compares
+/// the promoted image's commit rather than the local checkout.
 fn source_note(
     ctx: &Context,
     mode: &crate::traffic::Mode,
     live: Option<&crate::source::Source>,
+    planned: Option<&crate::commands::release::Commit>,
 ) -> Option<String> {
     if matches!(mode, crate::traffic::Mode::Preview { .. }) {
         return None;
     }
     let dir = crate::commands::config_dir(ctx);
-    crate::source::plan_note(&dir, crate::source::current(&dir).as_ref(), live)
+    match planned {
+        Some(crate::commands::release::Commit::Unknown) => None,
+        Some(crate::commands::release::Commit::Recorded(src)) => {
+            crate::source::plan_note(&dir, Some(src), live)
+        }
+        Some(crate::commands::release::Commit::Checkout(src)) => {
+            crate::source::plan_note(&dir, src.as_ref(), live)
+        }
+        None => crate::source::plan_note(&dir, crate::source::current(&dir).as_ref(), live),
+    }
 }
 
 /// The job a deploy in `mode` changes: the job itself, or with `--preview`
@@ -946,7 +1010,7 @@ async fn job_plan(
             action: ServiceAction::NoChange,
             changes: Vec::new(),
             image: decision.image,
-            build: decision.build,
+            build: None,
             notes,
         });
     }
@@ -962,19 +1026,30 @@ async fn job_plan(
                 poll: PollConfig::default(),
                 timeout: Duration::from_secs(30),
             };
-            match rec.get(&target.service_name()).await? {
-                None => crate::plan::job_changes(None, desired, &decision.image),
-                Some(job) => match crate::gcp::jobs::check_job_ownership(&job, &d.app, &d.stage) {
-                    Err(e) => {
-                        notes.push(format!("{}; deploy will refuse", e.message));
-                        (ServiceAction::Conflict, Vec::new())
+            match rec.get(&target.service_name()).await {
+                Ok(None) => crate::plan::job_changes(None, desired, &decision.image),
+                Ok(Some(job)) => {
+                    match crate::gcp::jobs::check_job_ownership(&job, &d.app, &d.stage) {
+                        Err(e) => {
+                            notes.push(format!("{}; deploy will refuse", e.message));
+                            (ServiceAction::Conflict, Vec::new())
+                        }
+                        Ok(()) => crate::plan::job_changes(
+                            Some(&crate::gcp::jobs::observed_flat(&job)),
+                            desired,
+                            &decision.image,
+                        ),
                     }
-                    Ok(()) => crate::plan::job_changes(
-                        Some(&crate::gcp::jobs::observed_flat(&job)),
-                        desired,
-                        &decision.image,
-                    ),
-                },
+                }
+                Err(e) if d.apis.enable && e.kind == crate::error::ErrorKind::Prerequisite => {
+                    notes.push(
+                        "Cloud Run API is not enabled yet; deploy enables it before creating the job"
+                            .into(),
+                    );
+                    let (_, c) = crate::plan::job_changes(None, desired, &decision.image);
+                    (ServiceAction::Create, c)
+                }
+                Err(e) => return Err(e),
             }
         }
     };
@@ -1005,12 +1080,22 @@ pub async fn holder_records(r: &Resolved, run: &Services, jobs: &Jobs) -> Result
     let live = match h.is_job() {
         false => match run.get_service().set_name(h.service_name()).send().await {
             Ok(svc) => Some((svc.labels, svc.annotations)),
-            Err(e) if crate::gcp::is_not_found(&e) => None,
+            Err(e)
+                if crate::gcp::is_not_found(&e)
+                    || (h.apis.enable && crate::gcp::is_service_disabled(&e)) =>
+            {
+                None
+            }
             Err(e) => return Err(crate::gcp::api_error(e, "reading the service")),
         },
         true => match jobs.get_job().set_name(h.service_name()).send().await {
             Ok(j) => Some((j.labels, j.annotations)),
-            Err(e) if crate::gcp::is_not_found(&e) => None,
+            Err(e)
+                if crate::gcp::is_not_found(&e)
+                    || (h.apis.enable && crate::gcp::is_service_disabled(&e)) =>
+            {
+                None
+            }
             Err(e) => return Err(crate::gcp::api_error(e, "reading the job")),
         },
     };
@@ -1061,6 +1146,48 @@ pub fn domains_record(
         .map(|v| crate::domains::Recorded::decode(v))
 }
 
+/// Reads the changelog version when `plan --tag` or `--tag-rc` is passed.
+fn plan_release_version(
+    ctx: &Context,
+    tag: bool,
+    tag_rc: bool,
+    selected: &[&Deployment],
+) -> Result<Option<(crate::build::release::ReleaseKind, String)>> {
+    if !(tag || tag_rc) {
+        return Ok(None);
+    }
+    let folder = selected.iter().find_map(|d| match &d.artifact {
+        Artifact::Build(b) => Some(b.context_dir.as_path()),
+        Artifact::Promote(p) => Some(p.context_dir.as_path()),
+        Artifact::Image { .. } => None,
+    });
+    let config_dir = crate::commands::config_dir(ctx);
+    let dirs: Vec<&std::path::Path> = folder.into_iter().chain([config_dir.as_path()]).collect();
+    let path = crate::build::release::find_changelog(&dirs).ok_or_else(|| {
+        crate::error::Error::config(format!(
+            "--tag needs a changelog ({}) in {}",
+            crate::build::release::CHANGELOG_NAMES.join(", "),
+            dirs.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" or ")
+        ))
+    })?;
+    let text = std::fs::read_to_string(&path)?;
+    let version = crate::build::release::latest_version(&text).ok_or_else(|| {
+        crate::error::Error::config(format!(
+            "no `vX.Y.Z` or `X.Y.Z` version heading found in {}",
+            path.display()
+        ))
+    })?;
+    let kind = if tag_rc {
+        crate::build::release::ReleaseKind::Candidate
+    } else {
+        crate::build::release::ReleaseKind::Release
+    };
+    Ok(Some((kind, version)))
+}
+
 /// Stage-wide steps (once) and removals, then each selected service and
 /// job.
 async fn stack_plan(
@@ -1069,6 +1196,7 @@ async fn stack_plan(
     only: &[String],
     mode: &crate::traffic::Mode,
     offline: bool,
+    version: Option<(crate::build::release::ReleaseKind, &str)>,
 ) -> Result<StackPlan> {
     let selected = r.select(only)?;
     let first = r.first();
@@ -1103,7 +1231,8 @@ async fn stack_plan(
     let owners: Vec<&Deployment> = selected.iter().map(|d| r.build_owner(d)).collect();
     let ours = crate::source::current(&crate::commands::config_dir(ctx));
     if offline {
-        let resolved_images = plan_resolutions(&cfg, &owners, None, None, ours.as_ref()).await?;
+        let resolved_images =
+            plan_resolutions(&cfg, &owners, None, None, ours.as_ref(), version).await?;
         for d in &selected {
             let promotion = resolution_of(&resolved_images, r.build_owner(d));
             match d.is_job() {
@@ -1153,6 +1282,7 @@ async fn stack_plan(
         Some(&readers),
         Some(&registry),
         ours.as_ref(),
+        version,
     )
     .await?;
     let prov = Provisioner::new(first, &session, &run).await?.with_stack(r);
@@ -1204,7 +1334,33 @@ async fn stack_plan(
     for l in &records.lease {
         notes.push(format!("the stage is busy: {l}; deploy waits for it"));
     }
-    notes.extend(source_note(ctx, mode, records.source.as_ref()));
+    let stage_commit = resolved_images
+        .iter()
+        .filter(|(_, r)| r.promoted.is_some())
+        .map(|(_, r)| r.commit.clone())
+        .reduce(|a, b| match (a, b) {
+            (crate::commands::release::Commit::Unknown, _)
+            | (_, crate::commands::release::Commit::Unknown) => {
+                crate::commands::release::Commit::Unknown
+            }
+            (
+                crate::commands::release::Commit::Recorded(sa),
+                crate::commands::release::Commit::Recorded(sb),
+            ) => {
+                if sb.time < sa.time {
+                    crate::commands::release::Commit::Recorded(sb)
+                } else {
+                    crate::commands::release::Commit::Recorded(sa)
+                }
+            }
+            (a, _) => a,
+        });
+    notes.extend(source_note(
+        ctx,
+        mode,
+        records.source.as_ref(),
+        stage_commit.as_ref(),
+    ));
     // Custom domains change with a full deploy (removals: of everything).
     match crate::provision::domains_step(r, domains_previous, only.is_empty()) {
         Some(s) if full => steps.push(prov.check(&s, true).await),
@@ -1222,6 +1378,11 @@ async fn stack_plan(
             steps.push(unlisted_check(&s, first));
         }
         for what in shared.unchecked {
+            steps.push(StepCheck {
+                step: format!("check unlisted {what}"),
+                state: StepState::Unknown,
+                detail: "could not read live policy".into(),
+            });
             notes.push(format!(
                 "could not check for access runway.yaml does not list ({what})"
             ));
@@ -1232,10 +1393,19 @@ async fn stack_plan(
                     steps.push(prov.check(&s, true).await);
                 }
             }
-            Err(e) => notes.push(format!(
-                "could not check for schedules runway created ({})",
-                e.message
-            )),
+            Err(e) if r.schedules.is_empty() && e.kind == crate::error::ErrorKind::Prerequisite => {
+            }
+            Err(e) => {
+                steps.push(StepCheck {
+                    step: "check orphan schedules".into(),
+                    state: StepState::Unknown,
+                    detail: e.message.clone(),
+                });
+                notes.push(format!(
+                    "could not check for schedules runway created ({})",
+                    e.message
+                ));
+            }
         }
         match prov.orphan_workflows().await {
             Ok(left) => {
@@ -1245,18 +1415,31 @@ async fn stack_plan(
             }
             Err(e) if r.workflows.is_empty() && e.kind == crate::error::ErrorKind::Prerequisite => {
             }
-            Err(e) => notes.push(format!(
-                "could not check for workflows runway created ({})",
-                e.message
-            )),
+            Err(e) => {
+                steps.push(StepCheck {
+                    step: "check orphan workflows".into(),
+                    state: StepState::Unknown,
+                    detail: e.message.clone(),
+                });
+                notes.push(format!(
+                    "could not check for workflows runway created ({})",
+                    e.message
+                ));
+            }
         }
-        for o in crate::commands::undeploy::orphan_workloads(r, &run, &jobs).await? {
-            notes.push(format!(
-                "{} {} is no longer in runway.yaml; remove it with `runway undeploy --stage {} --orphans`",
-                if o.is_job() { "job" } else { "service" },
-                o.service_id,
-                first.stage
-            ));
+        match crate::commands::undeploy::orphan_workloads(r, &run, &jobs).await {
+            Ok(orphans) => {
+                for o in orphans {
+                    notes.push(format!(
+                        "{} {} is no longer in runway.yaml; remove it with `runway undeploy --stage {} --orphans`",
+                        if o.is_job() { "job" } else { "service" },
+                        o.service_id,
+                        first.stage
+                    ));
+                }
+            }
+            Err(e) if first.apis.enable && e.kind == crate::error::ErrorKind::Prerequisite => {}
+            Err(e) => return Err(e),
         }
     } else if !revokes.is_empty() {
         notes.push(format!(
@@ -1321,7 +1504,7 @@ mod promotion_tests {
         let (_d, cfg, r) = stage("uat");
         let d = r.first();
         assert!(matches!(d.artifact, Artifact::Promote(_)));
-        let offline = plan_resolutions(&cfg, &[d], None, None, None)
+        let offline = plan_resolutions(&cfg, &[d], None, None, None, None)
             .await
             .unwrap();
         let (plan, _) = compute(

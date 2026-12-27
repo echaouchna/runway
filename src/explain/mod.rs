@@ -18,6 +18,13 @@ use serde::Serialize;
 use std::io::IsTerminal;
 
 #[derive(Serialize)]
+struct ExplainedIssue {
+    stage: String,
+    severity: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
 struct Explained<'a> {
     #[serde(flatten)]
     entry: &'a Entry,
@@ -27,6 +34,8 @@ struct Explained<'a> {
     set_in_file: Vec<file::Place>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     per_stage: Vec<file::StageValue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    issues: Vec<ExplainedIssue>,
 }
 
 fn explained<'a>(e: &'a Entry, f: Option<&FileInfo>) -> Explained<'a> {
@@ -35,6 +44,18 @@ fn explained<'a>(e: &'a Entry, f: Option<&FileInfo>) -> Explained<'a> {
         docs: e.docs_url(),
         set_in_file: f.map(|f| f.places(e)).unwrap_or_default(),
         per_stage: f.map(|f| f.values(e)).unwrap_or_default(),
+        issues: f
+            .map(|f| {
+                f.issues(e)
+                    .into_iter()
+                    .map(|(stage, severity, message)| ExplainedIssue {
+                        stage,
+                        severity,
+                        message: message.to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -52,6 +73,22 @@ pub fn run(ctx: &Context, args: ExplainArgs) -> Result<()> {
         })?),
     };
     if ctx.output == OutputFormat::Json {
+        if args.agent {
+            let prefix = entry.map(|e| format!("{}.", e.path));
+            let entries: Vec<_> = catalog()
+                .iter()
+                .filter(|x| match (entry, &prefix) {
+                    (Some(root), Some(p)) => x.path == root.path || x.path.starts_with(p),
+                    _ => true,
+                })
+                .map(|e| explained(e, file.as_ref()))
+                .collect();
+            print_json(&serde_json::json!({
+                "file_error": file.as_ref().and_then(|f| f.error.as_deref()),
+                "entries": entries,
+            }));
+            return Ok(());
+        }
         match entry {
             Some(e) => print_json(&explained(e, file.as_ref())),
             None => print_json(

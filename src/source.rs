@@ -23,7 +23,7 @@ pub struct Source {
 
 impl Source {
     pub fn short(&self) -> &str {
-        &self.commit[..self.commit.len().min(12)]
+        &self.commit[..self.commit.floor_char_boundary(12)]
     }
 
     pub fn encode(&self) -> String {
@@ -68,18 +68,47 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// without a checkout. `None`: not a git checkout (no guard).
 pub fn current(dir: &Path) -> Option<Source> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    if let (Some(commit), Some(time)) = (env("RUNWAY_SOURCE_COMMIT"), env("RUNWAY_SOURCE_TIME")) {
-        let time = time.trim().parse::<Timestamp>().ok().or_else(|| {
-            time.trim()
+    if let Some(commit) = env("RUNWAY_SOURCE_COMMIT") {
+        let commit = commit.trim().to_string();
+        if let Some(raw_time) = env("RUNWAY_SOURCE_TIME") {
+            let parsed = raw_time.trim().parse::<Timestamp>().ok().or_else(|| {
+                raw_time
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|s| Timestamp::from_second(s).ok())
+            });
+            if let Some(time) = parsed {
+                return Some(Source {
+                    commit,
+                    time,
+                    dirty: false,
+                });
+            }
+            tracing::warn!(
+                value = %raw_time,
+                "RUNWAY_SOURCE_TIME is not valid RFC 3339 or Unix seconds; falling back to git"
+            );
+        }
+        // If only RUNWAY_SOURCE_COMMIT is set (e.g. a CI tag pipeline), try
+        // reading its committer timestamp from git before falling back.
+        if let Some(secs) = git(dir, &["log", "-1", "--format=%ct", &commit])
+            && let Some(time) = secs
                 .parse::<i64>()
                 .ok()
                 .and_then(|s| Timestamp::from_second(s).ok())
-        })?;
-        return Some(Source {
-            commit: commit.trim().to_string(),
-            time,
-            dirty: false,
-        });
+        {
+            return Some(Source {
+                commit,
+                time,
+                dirty: false,
+            });
+        }
+        if env("RUNWAY_SOURCE_TIME").is_none() {
+            tracing::warn!(
+                "RUNWAY_SOURCE_COMMIT is set without RUNWAY_SOURCE_TIME (and git cannot resolve it); falling back to HEAD"
+            );
+        }
     }
     let line = git(dir, &["log", "-1", "--format=%H %ct", "HEAD"])?;
     let (commit, secs) = line.split_once(' ')?;
@@ -307,6 +336,7 @@ mod tests {
         let d = dir.path();
         let run = |args: &[&str], date: &str| {
             Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
                 .arg("-C")
                 .arg(d)
                 .args(args)

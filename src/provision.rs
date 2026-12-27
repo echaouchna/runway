@@ -236,7 +236,7 @@ pub struct Unlisted {
 }
 
 /// `removals` followed by those of `more` they do not already cover (the
-/// same member, role and resource).
+/// same member, role, resource and IAP service).
 pub fn merge_removals(mut removals: Vec<Step>, more: Vec<Step>) -> Vec<Step> {
     for step in more {
         let covered = removals.iter().any(|r| match (r, &step) {
@@ -244,6 +244,7 @@ pub fn merge_removals(mut removals: Vec<Step>, more: Vec<Step>) -> Vec<Step> {
                 iam::same_member(&a.member, &b.member)
                     && normalize_dataset_role(&a.role) == normalize_dataset_role(&b.role)
                     && a.target == b.target
+                    && a.service == b.service
             }
             (a, b) => a == b,
         });
@@ -274,6 +275,15 @@ pub fn recorded_grants(
 /// grants removed from the configuration that are not revoked yet. A
 /// configured grant that was already present when runway checked it (granted
 /// by hand or by another tool) is never recorded, so never revoked.
+/// Whether two managed grants refer to the same IAM binding (case-insensitive
+/// member, normalized BigQuery dataset role, same target and IAP service).
+fn same_grant(a: &ManagedGrant, b: &ManagedGrant) -> bool {
+    iam::same_member(&a.member, &b.member)
+        && normalize_dataset_role(&a.role) == normalize_dataset_role(&b.role)
+        && a.target == b.target
+        && a.service == b.service
+}
+
 pub fn grant_record(
     recorded: &[ManagedGrant],
     desired: &[ManagedGrant],
@@ -282,11 +292,18 @@ pub fn grant_record(
 ) -> Vec<ManagedGrant> {
     let mut out: Vec<ManagedGrant> = desired
         .iter()
-        .filter(|g| recorded.contains(g) || added.contains(g))
+        .filter(|g| {
+            recorded.iter().any(|r| same_grant(r, g)) || added.iter().any(|a| same_grant(a, g))
+        })
         .cloned()
         .collect();
     if keep_removed {
-        out.extend(recorded.iter().filter(|g| !desired.contains(g)).cloned());
+        out.extend(
+            recorded
+                .iter()
+                .filter(|r| !desired.iter().any(|d| same_grant(d, r)))
+                .cloned(),
+        );
     }
     out
 }
@@ -308,13 +325,7 @@ pub fn revoke_steps(recorded: &[ManagedGrant], d: &Deployment) -> Vec<Step> {
 /// resource), maybe for another reason: an `invokers` entry removed while a
 /// workflow's account still calls the service keeps its access.
 fn still_wanted(desired: &[ManagedGrant], g: &ManagedGrant) -> bool {
-    desired.iter().any(|x| {
-        x == g
-            || (iam::same_member(&x.member, &g.member)
-                && x.role == g.role
-                && x.target.is_some()
-                && x.target == g.target)
-    })
+    desired.iter().any(|x| same_grant(x, g))
 }
 
 impl Step {
@@ -2055,6 +2066,9 @@ impl<'a> Provisioner<'a> {
                     }
                     // A stale etag (conflict) means nothing was written.
                     if (is_ambiguous(&e) || is_concurrency_conflict(&e)) && attempt < 4 {
+                        let wait = std::time::Duration::from_millis(200 * (1u64 << (attempt - 1)));
+                        crate::poll::sleep_or_cancel(wait, &format!("retrying IAM update on {t}"))
+                            .await?;
                         continue;
                     }
                     return Err(
@@ -2546,7 +2560,15 @@ impl<'a> Provisioner<'a> {
             }
         }
         let desired = crate::gcp::workflows::render(w, &urls).map(|(source, env)| {
-            crate::gcp::workflows::desired(w, &d.project, &d.app, &d.stage, source, env)
+            crate::gcp::workflows::desired(
+                w,
+                &d.project,
+                &d.app,
+                &d.stage,
+                source,
+                env,
+                live.as_ref(),
+            )
         });
         Ok((live, desired))
     }
@@ -2697,7 +2719,7 @@ impl<'a> Provisioner<'a> {
                 .flatten()
                 .collect();
             results.sort_by_key(|(i, _)| *i);
-            let mut error = None;
+            let mut error: Option<Error> = None;
             for (_, r) in results {
                 match r {
                     Ok(r) => {
@@ -2705,7 +2727,15 @@ impl<'a> Provisioner<'a> {
                         done.push(r);
                     }
                     Err(e) => {
-                        error.get_or_insert(e);
+                        if let Some(first) = &error {
+                            progress.warn(format!(
+                                "another step in this wave also failed: {}",
+                                e.detailed_message()
+                            ));
+                            let _ = first;
+                        } else {
+                            error = Some(e);
+                        }
                     }
                 }
             }
@@ -2923,9 +2953,11 @@ impl<'a> Provisioner<'a> {
         {
             Ok(sa) if sa.disabled => {
                 return Err(
-                    Error::prerequisite(format!("service account {email} is disabled")).hint(
-                        format!("enable it: gcloud iam service-accounts enable {email}"),
-                    ),
+                    Error::prerequisite(format!("service account {email} is disabled"))
+                        .permanent()
+                        .hint(format!(
+                            "enable it: gcloud iam service-accounts enable {email}"
+                        )),
                 );
             }
             Ok(_) => return Ok((StepOutcome::Unchanged, format!("{email} exists"))),
@@ -3155,16 +3187,10 @@ impl<'a> Provisioner<'a> {
             )
             .poller()
             .until_done();
-        match tokio::time::timeout(LRO_TIMEOUT, op).await {
-            Err(_) => {
-                return Err(Error::new(
-                    ErrorKind::Timeout,
-                    "timed out binding the project tag",
-                ));
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) if status_code(&e) == Some(Code::AlreadyExists) => {}
-            Ok(Err(e)) => {
+        match crate::poll::with_timeout_ctrl_c(LRO_TIMEOUT, op, "binding the project tag").await? {
+            Ok(_) => {}
+            Err(e) if status_code(&e) == Some(Code::AlreadyExists) => {}
+            Err(e) => {
                 return Err(api_error(e, &format!("binding tag {namespaced} to the project")).hint(
                     "the deployer needs roles/resourcemanager.tagUser on the tag value and on the project",
                 ));
@@ -3172,6 +3198,7 @@ impl<'a> Provisioner<'a> {
         }
         // Wait until the binding is visible as an effective tag.
         let deadline = std::time::Instant::now() + TAG_PROPAGATION_TIMEOUT;
+        let mut notified = false;
         loop {
             if self.project_tag_effective(key, value).await? {
                 return Ok((
@@ -3188,7 +3215,18 @@ impl<'a> Provisioner<'a> {
                     ),
                 ));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if !notified {
+                eprintln!(
+                    "    waiting for project tag {namespaced} to become effective (up to {}s)...",
+                    TAG_PROPAGATION_TIMEOUT.as_secs()
+                );
+                notified = true;
+            }
+            crate::poll::sleep_or_cancel(
+                std::time::Duration::from_secs(5),
+                &format!("waiting for project tag {namespaced} propagation"),
+            )
+            .await?;
         }
     }
 
@@ -3271,6 +3309,7 @@ impl<'a> Provisioner<'a> {
         }
         // Wait until organization policy evaluation can see it.
         let deadline = std::time::Instant::now() + TAG_PROPAGATION_TIMEOUT;
+        let mut notified = false;
         loop {
             if self.service_tag_effective(key, value).await? {
                 return Ok((
@@ -3287,13 +3326,24 @@ impl<'a> Provisioner<'a> {
                     ),
                 ));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if !notified {
+                eprintln!(
+                    "    waiting for service tag {key}={value} to become effective (up to {}s)...",
+                    TAG_PROPAGATION_TIMEOUT.as_secs()
+                );
+                notified = true;
+            }
+            crate::poll::sleep_or_cancel(
+                std::time::Duration::from_secs(5),
+                &format!("waiting for service tag {key}={value} propagation"),
+            )
+            .await?;
         }
     }
 
     async fn bind_service_tag(&self, key: &str, value: &str, value_name: &str) -> Result<()> {
         let parent = tag_parent(&self.d.project, &self.d.region, &self.d.service_id);
-        let res = missing(&self.clients.tag_bindings, "TagBindings")?
+        let op = missing(&self.clients.tag_bindings, "TagBindings")?
             .create_tag_binding()
             .set_tag_binding(
                 TagBinding::new()
@@ -3301,9 +3351,10 @@ impl<'a> Provisioner<'a> {
                     .set_tag_value(value_name),
             )
             .poller()
-            .until_done()
-            .await;
-        match res {
+            .until_done();
+        match crate::poll::with_timeout_ctrl_c(LRO_TIMEOUT, op, &format!("binding tag {key}={value}"))
+            .await?
+        {
             Ok(_) => Ok(()),
             Err(e) if status_code(&e) == Some(Code::AlreadyExists) => Ok(()),
             Err(e) => Err(api_error(e, &format!("binding tag {key}={value}")).hint(
@@ -3532,6 +3583,9 @@ impl<'a> Provisioner<'a> {
             match self.set_policy(t, p).await {
                 Ok(_) => return Ok(StepOutcome::Changed),
                 Err(e) if (is_concurrency_conflict(&e) || is_ambiguous(&e)) && attempt < 4 => {
+                    let wait = std::time::Duration::from_millis(200 * (1u64 << (attempt - 1)));
+                    crate::poll::sleep_or_cancel(wait, &format!("retrying IAM revoke on {t}"))
+                        .await?;
                     continue;
                 }
                 Err(e) => {
@@ -3899,13 +3953,14 @@ impl<'a> Provisioner<'a> {
     }
 
     async fn unbind_tag(&self, binding: &str, value: &str) -> Result<(StepOutcome, String)> {
-        let res = missing(&self.clients.tag_bindings, "TagBindings")?
+        let op = missing(&self.clients.tag_bindings, "TagBindings")?
             .delete_tag_binding()
             .set_name(binding)
             .poller()
-            .until_done()
-            .await;
-        match res {
+            .until_done();
+        match crate::poll::with_timeout_ctrl_c(LRO_TIMEOUT, op, &format!("unbinding tag {value}"))
+            .await?
+        {
             Ok(_) => Ok((StepOutcome::Changed, format!("unbound {value}"))),
             Err(e) if is_not_found(&e) => {
                 Ok((StepOutcome::Unchanged, format!("{value} already unbound")))
@@ -4126,13 +4181,13 @@ impl<'a> Provisioner<'a> {
             Err(e) if is_not_found(&e) => return Ok(BucketState::Missing),
             Err(e) if status_code(&e) == Some(Code::PermissionDenied) => {
                 return Err(Error::new(
-                    ErrorKind::Conflict,
+                    ErrorKind::Prerequisite,
                     format!(
-                        "bucket gs://{} exists but is not readable: it belongs to another project, or the deployer lacks storage.buckets.get",
+                        "cannot read bucket gs://{}: the deployer lacks storage.buckets.get, or the bucket belongs to another project",
                         cfg.name
                     ),
                 )
-                .hint("bucket names are global; pick another name (for example prefix it with ${project})"));
+                .hint("grant the deployer storage.buckets.get (roles/storage.admin or roles/storage.bucketViewer), or pick a globally unique bucket name (for example prefix it with ${project})"));
             }
             Err(e) => return Err(api_error(e, &format!("reading bucket gs://{}", cfg.name))),
         };
@@ -4282,13 +4337,12 @@ impl<'a> Provisioner<'a> {
             )
             .poller()
             .until_done();
-        match tokio::time::timeout(LRO_TIMEOUT, op).await {
-            Err(_) => Err(Error::new(ErrorKind::Timeout, "timed out creating the repository")),
-            Ok(Ok(_)) => Ok((StepOutcome::Changed, format!("created {location}/{repository}"))),
-            Ok(Err(e)) if status_code(&e) == Some(Code::AlreadyExists) => {
+        match crate::poll::with_timeout_ctrl_c(LRO_TIMEOUT, op, "creating the repository").await? {
+            Ok(_) => Ok((StepOutcome::Changed, format!("created {location}/{repository}"))),
+            Err(e) if status_code(&e) == Some(Code::AlreadyExists) => {
                 Ok((StepOutcome::Unchanged, format!("{location}/{repository} exists")))
             }
-            Ok(Err(e)) => Err(api_error(e, "creating the Artifact Registry repository")
+            Err(e) => Err(api_error(e, "creating the Artifact Registry repository")
                 .hint("the deployer needs artifactregistry.repositories.create (roles/artifactregistry.admin)")),
         }
     }
@@ -4312,10 +4366,20 @@ impl<'a> Provisioner<'a> {
             .await
             .map_err(|e| Error::internal(format!("cannot reach Service Usage: {e}")))?;
         let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
         if status.is_success() {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
+                && let Some(err) = json.get("error")
+            {
+                let msg = err["message"].as_str().unwrap_or("unknown error");
+                return Err(Error::new(
+                    ErrorKind::Deploy,
+                    format!("creating the IAP service agent failed: {msg}"),
+                )
+                .hint("enable iap.googleapis.com and grant the deployer serviceusage.services.use (roles/serviceusage.serviceUsageConsumer)"));
+            }
             return Ok(());
         }
-        let body = resp.text().await.unwrap_or_default();
         let kind = match status.as_u16() {
             401 | 403 => ErrorKind::Prerequisite,
             400 | 404 => ErrorKind::Deploy,
@@ -5204,5 +5268,50 @@ stages: { prod: {} }"#,
             keys(&report),
             ["etl", "schedule nightly", "schedule start-etl"]
         );
+    }
+
+    #[test]
+    fn merge_removals_keeps_iap_revocations_for_different_services() {
+        let a = Step::Revoke(ManagedGrant {
+            member: "user:alice@example.com".into(),
+            role: "roles/iap.httpsResourceAccessor".into(),
+            target: None,
+            runtime: false,
+            service: Some("svc-a".into()),
+        });
+        let b = Step::Revoke(ManagedGrant {
+            member: "user:alice@example.com".into(),
+            role: "roles/iap.httpsResourceAccessor".into(),
+            target: None,
+            runtime: false,
+            service: Some("svc-b".into()),
+        });
+        let merged = merge_removals(vec![a.clone()], vec![b.clone(), a.clone()]);
+        assert_eq!(merged.len(), 2, "{merged:?}");
+    }
+
+    #[test]
+    fn same_grant_handles_member_case_and_bigquery_legacy_roles() {
+        let recorded = ManagedGrant {
+            member: "user:Alice@Example.com".into(),
+            role: "roles/bigquery.dataViewer".into(),
+            target: Some(RoleTarget::Dataset {
+                project: "my-gcp-project".into(),
+                dataset: "sales".into(),
+            }),
+            runtime: false,
+            service: None,
+        };
+        let wanted = ManagedGrant {
+            member: "user:alice@example.com".into(),
+            role: "READER".into(),
+            target: Some(RoleTarget::Dataset {
+                project: "my-gcp-project".into(),
+                dataset: "sales".into(),
+            }),
+            runtime: false,
+            service: None,
+        };
+        assert!(same_grant(&recorded, &wanted));
     }
 }

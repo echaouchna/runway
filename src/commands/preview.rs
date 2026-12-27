@@ -7,7 +7,7 @@
 
 use crate::build_client;
 use crate::cli::{Context, PreviewAction, PreviewDeleteArgs, PreviewPruneArgs};
-use crate::commands::traffic::{existing_tag, update_traffic};
+use crate::commands::traffic::{existing_tag, update_traffic_held};
 use crate::commands::{load, not_deployed};
 use crate::config::{Deployment, Overrides};
 use crate::deploy::{Reconciler, check_ownership};
@@ -148,25 +148,28 @@ pub async fn run(ctx: &Context, action: PreviewAction) -> Result<()> {
                     previews: lines,
                 },
                 PreviewAction::Delete(a) => {
-                    delete(ctx, d, &rec, &revisions, &svc, lines, a, &basis).await?
+                    delete(ctx, d, &rec, &revisions, &svc, lines, a, &basis, &held).await?
                 }
                 PreviewAction::Prune(a) => {
                     let info = info.as_ref().expect("read for prune");
-                    prune(ctx, d, &rec, &revisions, &svc, lines, a, info, &basis).await?
+                    prune(
+                        ctx, d, &rec, &revisions, &svc, lines, a, info, &basis, &held,
+                    )
+                    .await?
                 }
             });
         }
         for d in selected.iter().filter(|d| d.is_job()) {
             held.check()?;
-            let r = preview_jobs(ctx, d, &jobs, &action, info.as_ref(), &basis).await?;
+            let r = preview_jobs(ctx, d, &jobs, &action, info.as_ref(), &basis, &held).await?;
             if !r.previews.is_empty() || !several {
                 reports.push(r);
             }
         }
-        match (ctx.output, reports.len()) {
-            (OutputFormat::Json, 1) => print_json(&reports[0]),
+        match (ctx.output, several) {
+            (OutputFormat::Json, false) if reports.len() == 1 => print_json(&reports[0]),
             (OutputFormat::Json, _) => print_json(&reports),
-            (OutputFormat::Text, _) => reports.iter().for_each(print_text),
+            (OutputFormat::Text, _) => print_reports(&reports, several),
         }
         Ok(())
     }
@@ -184,6 +187,7 @@ async fn preview_jobs(
     action: &PreviewAction,
     info: Option<&BranchInfo>,
     basis: &str,
+    held: &crate::lease::Held,
 ) -> Result<PreviewReport> {
     let mut found = Vec::new();
     let mut token = String::new();
@@ -242,12 +246,19 @@ async fn preview_jobs(
             (_, true, true) => Some("removed"),
         };
         if status == Some("removed") {
+            held.check()?;
             ctx.progress.step(format!(
                 "Deleting preview job {}",
                 run::short_revision(&name)
             ));
-            let lro = jobs.delete_job().set_name(&name).send().await;
-            match lro {
+            let op = jobs.delete_job().set_name(&name).poller().until_done();
+            match crate::poll::with_timeout_ctrl_c(
+                std::time::Duration::from_secs(300),
+                op,
+                &format!("deleting preview job {}", run::short_revision(&name)),
+            )
+            .await?
+            {
                 Ok(_) => {}
                 Err(e) if is_not_found(&e) => {}
                 Err(e) => return Err(api_error(e, &format!("deleting job {name}"))),
@@ -344,14 +355,26 @@ async fn delete(
     mut lines: Vec<PreviewLine>,
     a: &PreviewDeleteArgs,
     basis: &str,
+    held: &crate::lease::Held,
 ) -> Result<PreviewReport> {
     let cur = run::current_traffic(svc);
     let mut remove = BTreeSet::new();
     let mut notes = Vec::new();
     for raw in &a.names {
         match existing_tag(&cur, raw, basis) {
+            Some(t) if t == CANARY_TAG => notes.push(format!(
+                "`{t}` on {} is a canary tag, not a preview (use `runway traffic --stage {} --promote`)",
+                d.service_id, d.stage
+            )),
             Some(t) => {
-                remove.insert(t);
+                if lines.iter().any(|l| l.tag == t && !l.preview) {
+                    notes.push(format!(
+                        "`{t}` on {} is not a runway preview tag (use `runway traffic --stage {} --remove-tag {t}` to remove it)",
+                        d.service_id, d.stage
+                    ));
+                } else {
+                    remove.insert(t);
+                }
             }
             None => notes.push(format!("{} has no preview `{raw}`", d.service_id)),
         }
@@ -373,6 +396,7 @@ async fn delete(
         &mut lines,
         a.yes,
         a.delete_revisions,
+        held,
     )
     .await?;
     Ok(PreviewReport {
@@ -396,6 +420,7 @@ async fn prune(
     a: &PreviewPruneArgs,
     info: &BranchInfo,
     basis: &str,
+    held: &crate::lease::Held,
 ) -> Result<PreviewReport> {
     let mut notes = Vec::new();
     if !info.history_complete {
@@ -436,6 +461,7 @@ async fn prune(
         &mut lines,
         a.yes,
         a.delete_revisions,
+        held,
     )
     .await?;
     Ok(PreviewReport {
@@ -460,6 +486,7 @@ async fn apply_removals(
     lines: &mut [PreviewLine],
     apply: bool,
     delete_revisions: bool,
+    held: &crate::lease::Held,
 ) -> Result<()> {
     let tags: Vec<String> = lines
         .iter()
@@ -479,7 +506,7 @@ async fn apply_removals(
     for t in &tags {
         cur.entries = traffic::remove_tag(&cur, t);
     }
-    let after = update_traffic(rec, svc, &cur.entries).await?;
+    let after = update_traffic_held(rec, svc, &cur.entries, held).await?;
     if delete_revisions {
         for l in lines
             .iter_mut()
@@ -645,13 +672,32 @@ fn branch_info(
         .or_else(|| std::env::var("CI_DEFAULT_BRANCH").ok())
         .unwrap_or_else(|| "main".into()),
     };
-    let existing: BTreeSet<String> = git(dir, &["ls-remote", "--heads", remote])?
+    let existing: BTreeSet<String> = if fetch {
+        git(dir, &["ls-remote", "--heads", remote])?
+            .lines()
+            .filter_map(|l| {
+                l.split_once("refs/heads/")
+                    .map(|(_, b)| b.trim().to_string())
+            })
+            .collect()
+    } else {
+        git(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                &format!("refs/remotes/{remote}/"),
+            ],
+        )?
         .lines()
         .filter_map(|l| {
-            l.split_once("refs/heads/")
-                .map(|(_, b)| b.trim().to_string())
+            l.trim()
+                .strip_prefix(&format!("{remote}/"))
+                .map(String::from)
         })
-        .collect();
+        .filter(|b| b != "HEAD")
+        .collect()
+    };
     if existing.is_empty() {
         return Err(Error::new(
             ErrorKind::Prerequisite,
@@ -692,7 +738,20 @@ fn branch_info(
     })
 }
 
-fn print_text(r: &PreviewReport) {
+fn print_reports(reports: &[PreviewReport], several: bool) {
+    for r in reports {
+        print_text(r, several);
+    }
+    if reports.iter().any(|r| {
+        r.action != "list"
+            && !r.applied
+            && r.previews.iter().any(|l| l.status == Some("would_remove"))
+    }) {
+        println!("Nothing changed. Re-run with --yes to remove them.");
+    }
+}
+
+fn print_text(r: &PreviewReport, header: bool) {
     let p = crate::style::out();
     for n in &r.notes {
         println!("{}", p.yellow(&format!("note: {n}")));
@@ -707,6 +766,9 @@ fn print_text(r: &PreviewReport) {
             }
         );
         return;
+    }
+    if header {
+        println!("{}:", p.bold(&r.service));
     }
     for l in &r.previews {
         let kind = if l.preview { "preview" } else { "tag" };
@@ -732,12 +794,6 @@ fn print_text(r: &PreviewReport) {
             l.revision,
             p.cyan(&l.url)
         );
-    }
-    if r.action != "list"
-        && !r.applied
-        && r.previews.iter().any(|l| l.status == Some("would_remove"))
-    {
-        println!("Nothing changed. Re-run with --yes to remove them.");
     }
 }
 
@@ -817,6 +873,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let sh = |dir: &Path, args: &[&str]| {
             let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
                 .arg("-C")
                 .arg(dir)
                 .args(args)

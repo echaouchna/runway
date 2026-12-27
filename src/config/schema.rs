@@ -135,15 +135,28 @@ pub struct RawProvider {
     pub tags: Option<BTreeMap<String, String>>,
 }
 
+/// Distinguishes an omitted YAML field (`None`) from an explicit `null`
+/// (`Some(None)`) or a value (`Some(Some(v))`), so stage overrides can clear
+/// inherited optional blocks with `null`.
+fn nullable<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawStage {
-    /// Stage values override top-level `vars`.
+    /// Stage values override top-level `vars`; `null` removes an inherited key.
     #[serde(default)]
-    pub vars: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub provider: RawProvider,
-    pub service: Option<RawService>,
+    /// Override for the main `service`; `null` removes it from this stage.
+    #[serde(default, deserialize_with = "nullable")]
+    pub service: Option<Option<RawService>>,
     pub defaults: Option<RawService>,
     /// Field overrides of named services; `null` removes one from the stage.
     #[serde(default)]
@@ -263,11 +276,14 @@ pub struct RawJob {
     pub env: Option<BTreeMap<String, Option<Scalar>>>,
     pub secrets: Option<BTreeMap<String, Option<RawSecretRef>>>,
     pub volumes: Option<BTreeMap<String, Option<RawVolume>>>,
-    pub identity: Option<RawIdentity>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub identity: Option<Option<RawIdentity>>,
     pub execution_environment: Option<String>,
     pub sandbox: Option<bool>,
-    pub vpc: Option<RawVpc>,
-    pub cloud_sql: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub vpc: Option<Option<RawVpc>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub cloud_sql: Option<Option<Vec<String>>>,
 }
 
 impl RawJob {
@@ -420,18 +436,23 @@ pub struct RawService {
     pub max_instances: Option<i64>,
     pub public: Option<bool>,
     /// Principals granted `roles/run.invoker` on the service. A stage list
-    /// replaces the inherited one.
-    pub invokers: Option<Vec<String>>,
+    /// replaces the inherited one; `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub invokers: Option<Option<Vec<String>>>,
     /// `all` (default), `internal` or `internal-and-cloud-load-balancing`.
     pub ingress: Option<String>,
-    /// HTTP startup (and liveness) probes. A stage block replaces the inherited one.
-    pub health_check: Option<RawHealthCheck>,
+    /// HTTP startup (and liveness) probes. A stage block replaces the inherited
+    /// one; `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub health_check: Option<Option<RawHealthCheck>>,
     /// First deploy only: create the service with a restricted ingress (and
     /// optionally a placeholder image), bind `tags`, wait until they are
-    /// effective, then apply the configured ingress.
-    pub bootstrap: Option<RawBootstrap>,
-    /// Google-built OpenTelemetry Collector as a sidecar.
-    pub otel_collector: Option<RawOtelCollector>,
+    /// effective, then apply the configured ingress. `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub bootstrap: Option<Option<RawBootstrap>>,
+    /// Google-built OpenTelemetry Collector as a sidecar. `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub otel_collector: Option<Option<RawOtelCollector>>,
     /// Extra containers next to the application, by container name. In
     /// stage overrides a `null` value removes an inherited sidecar.
     pub sidecars: Option<BTreeMap<String, Option<RawSidecar>>>,
@@ -448,10 +469,13 @@ pub struct RawService {
     /// Cloud Storage volumes mounted into the container, by volume name.
     /// In stage overrides a `null` value removes an inherited volume.
     pub volumes: Option<BTreeMap<String, Option<RawVolume>>>,
-    /// Identity-Aware Proxy. A stage block replaces the inherited one.
-    pub iap: Option<RawIap>,
-    /// Runtime service account management. A stage block replaces the inherited one.
-    pub identity: Option<RawIdentity>,
+    /// Identity-Aware Proxy. A stage block replaces the inherited one; `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub iap: Option<Option<RawIap>>,
+    /// Runtime service account management. A stage block replaces the inherited
+    /// one; `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub identity: Option<Option<RawIdentity>>,
     /// `request-based` (default: CPU only while handling requests) or
     /// `instance-based` (CPU always allocated, billed for the instance's
     /// whole lifetime).
@@ -463,19 +487,24 @@ pub struct RawService {
     /// Cloud Run sandboxes (preview): the app can run untrusted code with the
     /// `sandbox` command. Implies gen2.
     pub sandbox: Option<bool>,
-    /// Direct VPC egress. A stage block replaces the inherited one.
-    pub vpc: Option<RawVpc>,
+    /// Direct VPC egress. A stage block replaces the inherited one; `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub vpc: Option<Option<RawVpc>>,
     /// Cloud SQL instances (`PROJECT:REGION:INSTANCE`, or an instance name in
-    /// the deployment project and region), reachable under `/cloudsql`.
-    pub cloud_sql: Option<Vec<String>>,
-    /// Extra audiences accepted in ID tokens (besides the `run.app` URL).
-    pub custom_audiences: Option<Vec<String>>,
+    /// the deployment project and region), reachable under `/cloudsql`. `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub cloud_sql: Option<Option<Vec<String>>>,
+    /// Extra audiences accepted in ID tokens (besides the `run.app` URL). `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub custom_audiences: Option<Option<Vec<String>>>,
     /// Custom domains: `shop.example.com`, `example.com/api` (a path, with a
-    /// load balancer), or `shop.cloud.run` (a Cloud Run custom URL).
-    pub domains: Option<Vec<String>>,
+    /// load balancer), or `shop.cloud.run` (a Cloud Run custom URL). `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub domains: Option<Option<Vec<String>>>,
     /// Preview URLs on a domain: `*.preview.example.com` routes
-    /// `<tag>.preview.example.com` to each preview (load balancer modes).
-    pub preview_domain: Option<String>,
+    /// `<tag>.preview.example.com` to each preview (load balancer modes). `null` removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub preview_domain: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -372,6 +372,17 @@ fn print_items(items: &[Item]) {
 }
 
 pub async fn run(ctx: &Context, args: UndeployArgs) -> Result<()> {
+    if args.orphans && !args.stage.only.is_empty() {
+        return Err(Error::config(
+            "--orphans cannot be combined with --only (orphans are workloads no longer listed in runway.yaml)",
+        ));
+    }
+    if args.preview.is_some() && (args.delete_images || args.release_urls) {
+        return Err(Error::config(
+            "--preview only removes a preview URL; it cannot be combined with --delete-images or --release-urls",
+        ));
+    }
+    let cfg = crate::config::load(&ctx.config)?;
     let resolved = load(ctx, &args.stage.stage, &Overrides::default())?;
     let first = resolved.first();
     let p: &Progress = &ctx.progress;
@@ -380,6 +391,46 @@ pub async fn run(ctx: &Context, args: UndeployArgs) -> Result<()> {
         retry.attempts = n.saturating_add(1);
     }
     let selected = resolved.select(&args.stage.only)?;
+    // Guard against deleting an Artifact Registry package shared with another stage.
+    if args.delete_images && args.preview.is_none() {
+        let my_packages: Vec<String> = selected
+            .iter()
+            .filter_map(|d| crate::commands::release::stage_target(d).map(|t| t.image()))
+            .collect();
+        let mut shared_with: Vec<(String, String)> = Vec::new();
+        for other_stage in cfg.stage_names() {
+            if other_stage == args.stage.stage {
+                continue;
+            }
+            if let Ok(other_res) = crate::config::resolve(&cfg, &other_stage, &Overrides::default())
+            {
+                for od in &other_res.deployments {
+                    if let Some(t) = crate::commands::release::stage_target(od)
+                        && my_packages.contains(&t.image())
+                    {
+                        shared_with.push((t.image(), other_stage.clone()));
+                    }
+                }
+            }
+        }
+        shared_with.sort();
+        shared_with.dedup();
+        if !shared_with.is_empty() {
+            let details: Vec<String> = shared_with
+                .iter()
+                .map(|(img, st)| format!("{img} (also used by stage `{st}`)"))
+                .collect();
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                format!(
+                    "refusing --delete-images: image package is shared across stages: {}",
+                    details.join(", ")
+                ),
+            )
+            .permanent()
+            .hint("set a per-stage `provider.artifact_package` if you want stages to use separate Artifact Registry packages"));
+        }
+    }
     let session = connect(ctx, first).await?;
     let run_client = build_client!(Services, session)?;
     let jobs_client = build_client!(Jobs, session)?;
@@ -459,7 +510,7 @@ pub async fn run(ctx: &Context, args: UndeployArgs) -> Result<()> {
     let whole = args.stage.only.is_empty() && !args.orphans;
     // A stage without schedules makes no Cloud Scheduler call (as before
     // schedules existed), unless --orphans looks for those left behind.
-    let (schedules, delete_invoker) = match resolved.scheduler.is_some() || args.orphans {
+    let (schedules, delete_invoker) = match resolved.scheduler.is_some() || args.orphans || whole {
         false => (Vec::new(), None),
         true => {
             plan_schedules(
@@ -525,11 +576,15 @@ pub async fn run(ctx: &Context, args: UndeployArgs) -> Result<()> {
             "routed to what is removed until runway.yaml no longer lists them and the stage is deployed",
         ));
     }
-    let label = targets
-        .iter()
-        .map(|d| d.service_id.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let label = if targets.is_empty() {
+        format!("stage {}", args.stage.stage)
+    } else {
+        targets
+            .iter()
+            .map(|d| d.service_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
 
     if !args.yes {
         match ctx.output {
@@ -548,7 +603,14 @@ pub async fn run(ctx: &Context, args: UndeployArgs) -> Result<()> {
                 );
                 print_items(&items);
                 println!();
-                println!("Nothing was deleted. Re-run with --yes to apply.");
+                let would_change = items
+                    .iter()
+                    .any(|i| matches!(i.action, Action::Delete | Action::Revoke));
+                if would_change {
+                    println!("Nothing was deleted. Re-run with --yes to apply.");
+                } else {
+                    println!("Nothing to delete.");
+                }
             }
         }
         return Ok(());
@@ -733,14 +795,18 @@ async fn remove_previews(
     };
     let services: Vec<&&Deployment> = selected.iter().filter(|d| !d.is_job()).collect();
     let single = services.len() == 1 && selected.len() == 1;
+    let basis = crate::commands::preview_basis(resolved);
     let mut reports = Vec::new();
     for d in services {
         held.check()?;
         reports.push(
-            crate::commands::traffic::remove_preview(ctx, d, &rec, name, args.yes, single).await?,
+            crate::commands::traffic::remove_preview(
+                ctx, d, &rec, name, &basis, held, args.yes, single,
+            )
+            .await?,
         );
     }
-    let tag = crate::traffic::preview_tag(name, &crate::commands::preview_basis(resolved))
+    let tag = crate::traffic::preview_tag(name, &basis)
         .map_err(|e| Error::config(format!("--preview: {e}")))?;
     for d in selected.iter().filter(|d| d.is_job()) {
         let id = format!("{}-{tag}", d.service_id);
@@ -759,7 +825,14 @@ async fn remove_previews(
             (true, true) => {
                 held.check()?;
                 ctx.progress.step(format!("Deleting preview job {id}"));
-                match jobs.delete_job().set_name(&full).send().await {
+                let op = jobs.delete_job().set_name(&full).poller().until_done();
+                match crate::poll::with_timeout_ctrl_c(
+                    args.timeout,
+                    op,
+                    &format!("deleting job {id}"),
+                )
+                .await?
+                {
                     Ok(_) => {}
                     Err(e) if is_not_found(&e) => {}
                     Err(e) => return Err(api_error(e, &format!("deleting job {id}"))),
@@ -1281,9 +1354,7 @@ pub async fn execute_all(
         delete_images,
         timeout,
     };
-    // The workload holding the stage's lease (`last`, by full name) is
-    // deleted at the very end: until then the lease keeps every other run
-    // out, also while accounts and images are deleted.
+    // 1. Delete non-holder services/jobs first while the holder keeps the lease.
     let is_last = |d: &Deployment| last == Some(d.service_name().as_str());
     for (d, delete_service, _) in plans.iter().filter(|(d, _, _)| !is_last(d)) {
         prov.check_lease()?;
@@ -1299,23 +1370,14 @@ pub async fn execute_all(
         )
         .await?;
     }
-    // Each account once, with the roles every removed workload gave it.
+    // 2. Delete runtime service accounts while the lease is still held on the
+    //    holder workload, revoking roles from every workload sharing each account.
     let mut done: Vec<&str> = Vec::new();
     for (d, _, delete_sa) in plans {
         let email = d.service.service_account.as_str();
         if *delete_sa && !done.contains(&email) {
             done.push(email);
-            let mut merged = (*d).clone();
-            for (other, _, _) in plans {
-                if other.service.service_account != email {
-                    continue;
-                }
-                for role in &other.service.identity.roles {
-                    if !merged.service.identity.roles.contains(role) {
-                        merged.service.identity.roles.push(role.clone());
-                    }
-                }
-            }
+            let merged = merge_sa_roles(d, email, plans);
             prov.check_lease()?;
             execute(
                 &merged,
@@ -1330,22 +1392,8 @@ pub async fn execute_all(
             .await?;
         }
     }
-    if delete_images {
-        for (d, _, _) in plans {
-            prov.check_lease()?;
-            execute(
-                d,
-                run,
-                jobs,
-                prov,
-                retry,
-                p,
-                items,
-                phase(false, false, true),
-            )
-            .await?;
-        }
-    }
+    // 3. Delete the workload holding the lease last so the lease stays in force
+    //    until the end of the teardown.
     for (d, delete_service, _) in plans.iter().filter(|(d, _, _)| is_last(d)) {
         prov.check_lease()?;
         execute(
@@ -1360,7 +1408,66 @@ pub async fn execute_all(
         )
         .await?;
     }
+    if delete_images {
+        for (d, _, _) in plans {
+            execute(
+                d,
+                run,
+                jobs,
+                prov,
+                retry,
+                p,
+                items,
+                phase(false, false, true),
+            )
+            .await?;
+        }
+    }
     Ok(())
+}
+
+/// Collects all explicit and implied (secrets, volumes) roles granted to `email`
+/// across removed workloads so revoking before SA deletion leaves no dangling bindings.
+fn merge_sa_roles(d: &Deployment, email: &str, plans: &[(&Deployment, bool, bool)]) -> Deployment {
+    let mut merged = d.clone();
+    for (other, _, _) in plans {
+        if other.service.service_account != email {
+            continue;
+        }
+        for role in &other.service.identity.roles {
+            if !merged.service.identity.roles.contains(role) {
+                merged.service.identity.roles.push(role.clone());
+            }
+        }
+        for sec in other.service.all_secrets() {
+            let b = crate::config::RoleBinding {
+                role: "roles/secretmanager.secretAccessor".into(),
+                target: crate::config::RoleTarget::Secret {
+                    name: sec.full_name(&other.project),
+                },
+            };
+            if !merged.service.identity.roles.contains(&b) {
+                merged.service.identity.roles.push(b);
+            }
+        }
+        for vol in other.service.volumes.values() {
+            let role = if vol.read_only {
+                "roles/storage.objectViewer"
+            } else {
+                "roles/storage.objectUser"
+            };
+            let b = crate::config::RoleBinding {
+                role: role.into(),
+                target: crate::config::RoleTarget::Bucket {
+                    bucket: vol.bucket.clone(),
+                },
+            };
+            if !merged.service.identity.roles.contains(&b) {
+                merged.service.identity.roles.push(b);
+            }
+        }
+    }
+    merged
 }
 
 /// What a confirmed teardown deletes (from [`plan`]).
@@ -1443,14 +1550,16 @@ pub async fn execute(
                 .set_etag(&current.etag)
                 .poller()
                 .until_done();
-            match tokio::time::timeout(what.timeout, op).await {
-                Err(_) => Err(Error::new(
-                    ErrorKind::Timeout,
-                    "timed out deleting the service",
-                )),
-                Ok(Ok(_)) => Ok(StepOutcome::Changed),
-                Ok(Err(e)) if is_not_found(&e) => Ok(StepOutcome::Unchanged),
-                Ok(Err(e)) => Err(api_error(e, &format!("deleting {}", d.service_id))
+            match crate::poll::with_timeout_ctrl_c(
+                what.timeout,
+                op,
+                &format!("deleting {}", d.service_id),
+            )
+            .await?
+            {
+                Ok(_) => Ok(StepOutcome::Changed),
+                Err(e) if is_not_found(&e) => Ok(StepOutcome::Unchanged),
+                Err(e) => Err(api_error(e, &format!("deleting {}", d.service_id))
                     .hint("the deployer needs run.services.delete (roles/run.developer)")),
             }
         })

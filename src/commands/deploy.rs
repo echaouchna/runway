@@ -95,19 +95,20 @@ pub(crate) fn report_step(p: &Progress, r: &StepResult) {
     }
 }
 
-/// Wraps a failure that happens after the service is live.
+/// Wraps a failure that happens after the service or job is live.
 pub(crate) fn after_rollout(e: Error, d: &Deployment, url: Option<&str>) -> Error {
     let mut out = Error::new(
         e.kind,
         format!(
-            "service {} is deployed and ready{}, but a later step failed: {}",
-            d.service_id,
+            "{} is deployed and ready{}, but a later step failed: {}",
+            d.what(),
             url.map(|u| format!(" at {u}")).unwrap_or_default(),
             e.message
         ),
     )
     .hint("fix the cause and re-run `runway deploy`: completed steps are detected and skipped");
     out.hints.extend(e.hints);
+    out.source = e.source;
     out
 }
 
@@ -176,13 +177,31 @@ pub fn deploy_stage(
             many.join(", ")
         ))),
         (Some(s), many) if many.iter().any(|m| m == s) => Ok(s.to_string()),
-        (Some(s), many) => Err(Error::config(format!(
-            "--{option} deploys stage {} only (stages.<name>.release.flag), not `{s}`",
-            many.join(", ")
-        ))
-        .hint(format!(
-            "deploy `{s}` without --{option}, or map it with `stages.{s}.release.flag: {option}`"
-        ))),
+        (Some(s), many) => {
+            let from_env = std::env::var("RUNWAY_STAGE").ok().as_deref() == Some(s);
+            let mut err = Error::new(
+                ErrorKind::Config,
+                format!(
+                    "--{option} deploys stage {} only (stages.<name>.release.flag), not `{s}`{}",
+                    many.join(", "),
+                    if from_env {
+                        " (from RUNWAY_STAGE)"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .hint(format!(
+                "deploy `{s}` without --{option}, or map it with `stages.{s}.release.flag: {option}`"
+            ));
+            if from_env {
+                err = err.hint(format!(
+                    "or unset RUNWAY_STAGE / pass `--stage {}` explicitly",
+                    many[0]
+                ));
+            }
+            Err(err)
+        }
     }
 }
 
@@ -329,10 +348,12 @@ async fn run_single(
     let held = lease.held();
     provisioner.hold(held.clone());
     // A deploy of an older commit than the one serving is refused (previews
-    // do not change what serves). A promotion's commit is its image's.
+    // do not change what serves; canaries do not stamp the serving commit
+    // before promotion so a failed canary never blocks rolling back).
     let source = crate::commands::deploy_commit(ctx, &resolution.commit);
-    let records_source = !matches!(mode, crate::traffic::Mode::Preview { .. });
-    if records_source && resolution.commit != crate::commands::release::Commit::Unknown {
+    let checks_source = !matches!(mode, crate::traffic::Mode::Preview { .. });
+    let records_source = mode == crate::traffic::Mode::Full;
+    if checks_source && resolution.commit != crate::commands::release::Commit::Unknown {
         let live = existing
             .as_ref()
             .filter(|svc| run::ownership(svc, &d.app, &d.stage) == run::Ownership::Owned)
@@ -496,21 +517,26 @@ async fn run_single(
             poll: PollConfig::default(),
         };
         let package = d.image_package();
-        let inputs = BuildInputs {
-            project: &d.project,
-            region: &d.region,
-            app: &package,
-            stage: &d.stage,
-            config: cfg,
-            source,
-            image_checked: decision.build.as_ref().and_then(|b| b.will_build) == Some(true),
-            timeout: args.build_timeout,
-            force: args.force_build || cfg.rebuild_always,
-        };
+        let initial_checked = decision.build.as_ref().and_then(|b| b.will_build) == Some(true);
+        let builder = &builder;
         // A retry re-checks for the image / an in-flight build first, so it
         // never builds the same source twice.
         Ok(Some(
-            with_retry(&retry, p, "build image", |_| builder.build(&inputs)).await?,
+            with_retry(&retry, p, "build image", |attempt| {
+                let inputs = BuildInputs {
+                    project: &d.project,
+                    region: &d.region,
+                    app: &package,
+                    stage: &d.stage,
+                    config: cfg,
+                    source,
+                    image_checked: attempt == 1 && initial_checked,
+                    timeout: args.build_timeout,
+                    force: args.force_build || cfg.rebuild_always,
+                };
+                async move { builder.build(&inputs).await }
+            })
+            .await?,
         ))
     };
     // The first failure stops the deploy; the other branch is not awaited.
@@ -619,13 +645,17 @@ async fn run_single(
             "create the service"
         };
         with_retry(&retry, p, what, |attempt| {
-            let (held, reconciler, name, placeholder) = (&held, &reconciler, &name, &placeholder);
+            let (held, reconciler, name, lease) = (&held, &reconciler, &name, &lease);
+            let mut spec = placeholder.clone();
+            if let Some((k, v)) = lease.annotation() {
+                spec.annotations.insert(k, v);
+            }
             async move {
                 roll_out(
                     reconciler,
                     d,
                     name,
-                    placeholder,
+                    &spec,
                     if attempt == 1 { Some(None) } else { None },
                     false,
                     held,
@@ -680,7 +710,7 @@ async fn run_single(
         (r.step.starts_with("project tag") || r.step.starts_with("tag "))
             && r.outcome == StepOutcome::Changed
     });
-    let (reconciler_ref, name_ref, spec_ref) = (&reconciler, &name, &base_spec);
+    let (reconciler_ref, name_ref, spec_ref, lease_ref) = (&reconciler, &name, &base_spec, &lease);
     let adopt = args.adopt;
     let held_ref = &held;
     let is_new = existing.is_none();
@@ -693,12 +723,16 @@ async fn run_single(
         } else {
             None
         };
+        let mut fresh_spec = spec_ref.clone();
+        if let Some((k, v)) = lease_ref.annotation() {
+            fresh_spec.annotations.insert(k, v);
+        }
         async move {
             roll_out(
                 reconciler_ref,
                 d,
                 name_ref,
-                spec_ref,
+                &fresh_spec,
                 known,
                 adopt,
                 held_ref,
@@ -885,15 +919,41 @@ async fn run_single(
         duration_seconds: started.elapsed().as_secs(),
     };
 
+    if mode == crate::traffic::Mode::Full {
+        match crate::commands::undeploy::orphan_workloads(resolved, &run_client, &jobs).await {
+            Ok(orphans) => {
+                for o in orphans {
+                    p.warn(format!(
+                        "{} {} is no longer in runway.yaml; remove it with `runway undeploy --stage {} --orphans`",
+                        if o.is_job() { "job" } else { "service" },
+                        o.service_id,
+                        d.stage
+                    ));
+                }
+            }
+            Err(e) if e.kind == ErrorKind::Prerequisite => {
+                tracing::debug!(error = %e.message, "orphan workloads not checked");
+            }
+            Err(e) => p.warn(format!(
+                "could not check for orphan services or jobs ({})",
+                e.message
+            )),
+        }
+    }
+
     match ctx.output {
         OutputFormat::Json => print_json(&result),
         OutputFormat::Text => print_text(p, &result),
     }
     if url.is_none() {
-        return Err(Error::new(
+        let mut e = Error::new(
             ErrorKind::Deploy,
             "the service is ready but reported no URL",
-        ));
+        );
+        if ctx.output == OutputFormat::Json {
+            e = e.reported();
+        }
+        return Err(e);
     }
     Ok(())
     }
@@ -947,7 +1007,7 @@ pub(crate) async fn roll_out(
     held: &crate::lease::Held,
     p: &Progress,
 ) -> Result<(Applied, Service, Vec<crate::plan::FieldChange>)> {
-    let (existing, applied, changes) = {
+    let (existing, applied, changes, service_only) = {
         let _writing = held.writing(name).await;
         held.check()?;
         let existing = match known {
@@ -956,6 +1016,7 @@ pub(crate) async fn roll_out(
         };
         if let Some(svc) = &existing {
             check_ownership(svc, &d.app, &d.stage, adopt)?;
+            held.verify_on(name, &svc.annotations)?;
         }
         let mut spec = run::spec_for_live(base_spec, existing.as_ref());
         // A preview or canary always runs in a revision of its own (marked by a
@@ -1016,6 +1077,10 @@ pub(crate) async fn roll_out(
                 })
                 .collect(),
         };
+        let service_only = existing.is_some()
+            && !force
+            && (spec.traffic.serve.is_some()
+                || changes.iter().all(|c| run::is_service_level(&c.field)));
         p.details(&change_lines(&changes));
         let parent = d.parent();
         let target = Target {
@@ -1028,15 +1093,23 @@ pub(crate) async fn roll_out(
             force,
         };
         let applied = reconciler.apply(&target, &spec, existing.clone()).await?;
-        (existing, applied, changes)
+        (existing, applied, changes, service_only)
     };
     let svc = match existing {
         Some(s)
             if applied.change == ServiceChange::Unchanged
-                && run::readiness(&s) == Readiness::Ready =>
+                && (if service_only {
+                    run::readiness_service_only(&s)
+                } else {
+                    run::readiness(&s)
+                }) == Readiness::Ready =>
         {
             p.info("no configuration changes");
             s
+        }
+        _ if service_only => {
+            p.step("Waiting for the service update to apply");
+            reconciler.wait_ready_service_only(name, &applied).await?
         }
         _ => {
             p.step("Waiting for the revision to become ready");
@@ -1102,12 +1175,17 @@ pub fn bootstrap_spec(
         vpc: None,
         cloud_sql: Vec::new(),
         custom_audiences: Vec::new(),
-        // The creation lease of a first deploy goes with the placeholder.
+        // The creation lease and grants record of a first deploy go with the placeholder.
         annotations: std::iter::once(("runway.dev/bootstrap".to_string(), image.clone()))
             .chain(
                 real.annotations
                     .get(crate::lease::ANNOTATION_LEASE)
                     .map(|v| (crate::lease::ANNOTATION_LEASE.to_string(), v.clone())),
+            )
+            .chain(
+                real.annotations
+                    .get(ANNOTATION_GRANTS)
+                    .map(|v| (ANNOTATION_GRANTS.to_string(), v.clone())),
             )
             .collect(),
         revision_annotations: Default::default(),
@@ -1143,22 +1221,40 @@ fn print_text(p: &Progress, r: &DeployResult) {
     ));
     s.push_str(&sm::field(&c, "Revision", &r.revision));
     match (&r.traffic_mode, &r.revision_url) {
-        (crate::traffic::Mode::Preview { tag }, url) => s.push_str(&sm::field(
-            &c,
-            "Preview",
-            &format!(
-                "{} (tag {tag}, no traffic)",
-                c.bold_cyan(url.as_deref().unwrap_or("(URL not reported yet)"))
-            ),
-        )),
-        (crate::traffic::Mode::Canary { percent }, url) => s.push_str(&sm::field(
-            &c,
-            "Canary",
-            &format!(
-                "{} ({percent}% of the traffic; `runway traffic --promote` finishes it)",
-                c.bold_cyan(url.as_deref().unwrap_or("(URL not reported yet)"))
-            ),
-        )),
+        (crate::traffic::Mode::Preview { tag }, url) => {
+            let note = if r.change == ServiceChange::Created {
+                format!("tag {tag}; first deploy serves 100% until a full deploy runs")
+            } else {
+                format!("tag {tag}, no traffic")
+            };
+            s.push_str(&sm::field(
+                &c,
+                "Preview",
+                &format!(
+                    "{} ({note})",
+                    c.bold_cyan(url.as_deref().unwrap_or("(URL not reported yet)"))
+                ),
+            ));
+        }
+        (crate::traffic::Mode::Canary { percent }, url) => {
+            if r.change == ServiceChange::Created {
+                s.push_str(&sm::field(
+                    &c,
+                    "Canary",
+                    "first deploy of a new service receives 100% traffic (no canary split yet)",
+                ));
+            } else {
+                s.push_str(&sm::field(
+                    &c,
+                    "Canary",
+                    &format!(
+                        "{} ({percent}% of the traffic; `runway traffic --stage {} --promote` finishes it)",
+                        c.bold_cyan(url.as_deref().unwrap_or("(URL not reported yet)")),
+                        r.stage
+                    ),
+                ));
+            }
+        }
         _ => {}
     }
     s.push_str(&sm::field(&c, "Image", &r.image));

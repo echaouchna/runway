@@ -278,6 +278,7 @@ pub async fn serving(r: &Readers<'_>, w: &Deployment) -> Result<Serving> {
             "{} of stage {} runs {i}, which is not pinned to a digest: it cannot be promoted as is",
             w.service_id, w.stage
         ))
+        .permanent()
         .hint(format!(
             "deploy stage {} again with runway: it pins images",
             w.stage
@@ -787,6 +788,7 @@ pub async fn select(
                 d.what(),
                 refused.join("; ")
             ))
+            .permanent()
             .hint(match from.as_slice() {
                 [one] => {
                     format!("deploy stage {one} with --tag-rc first, or deploy this commit there")

@@ -125,6 +125,15 @@ pub async fn save_holder(
         true => jobs.get(&name).await?.map(|j| j.labels),
         false => reconciler.get(&name).await?.map(|s| s.labels),
     };
+    if labels.is_none() {
+        if !record.is_empty() {
+            p.warn(format!(
+                "grants not recorded yet: {} does not exist yet (deploy it without --only so grants are tracked)",
+                holder.service_id
+            ));
+        }
+        return Ok(false);
+    }
     if let Some(l) = &labels
         && run::ownership_of(l, &holder.app, &holder.stage) != run::Ownership::Owned
         && !adopting
@@ -165,6 +174,12 @@ pub async fn save_domains_record(
     }
     let name = holder.d.service_name();
     let Some(svc) = reconciler.get(&name).await? else {
+        if value.is_some() {
+            p.warn(format!(
+                "custom domains not recorded yet: {} does not exist yet (deploy it without --only so domains are tracked)",
+                holder.d.service_id
+            ));
+        }
         return Ok(());
     };
     if run::ownership_of(&svc.labels, &holder.d.app, &holder.d.stage) != run::Ownership::Owned
@@ -450,21 +465,31 @@ pub async fn run(
     provisioner.hold(held.clone());
     let decisions: Vec<&ImageDecision> = resolutions.iter().map(|r| &r.decision).collect();
     // The stage's commit: its promoted images' (all from the source stage;
-    // unknown if any is), else this checkout's.
+    // unknown if any is; if several differ, the oldest so an older workload
+    // is still caught by the older-commit guard), else this checkout's.
     let stage_commit = resolutions
         .iter()
         .filter(|r| r.promoted.is_some())
         .map(|r| r.commit.clone())
-        .reduce(|a, b| match (&a, &b) {
+        .reduce(|a, b| match (a, b) {
             (Commit::Unknown, _) | (_, Commit::Unknown) => Commit::Unknown,
-            _ => a,
+            (Commit::Recorded(sa), Commit::Recorded(sb)) => {
+                if sb.time < sa.time {
+                    Commit::Recorded(sb)
+                } else {
+                    Commit::Recorded(sa)
+                }
+            }
+            (a, _) => a,
         })
         .unwrap_or(Commit::Checkout(ours.clone()));
     // A deploy of an older commit than the one serving is refused (previews
-    // do not change what serves).
+    // do not change what serves; canaries do not stamp the serving commit
+    // before promotion so a failed canary never blocks rolling back).
     let source = crate::commands::deploy_commit(ctx, &stage_commit);
-    let records_source = !matches!(mode, Mode::Preview { .. });
-    if records_source && stage_commit != Commit::Unknown {
+    let checks_source = !matches!(mode, Mode::Preview { .. });
+    let records_source = full;
+    if checks_source && stage_commit != Commit::Unknown {
         if let Some(l) = &records.source {
             p.info(format!("deployed: {l}"));
         }
@@ -498,22 +523,40 @@ pub async fn run(
     }
 
     // 3. Images: builds needed, or existing images (checked before any change).
+    // A canary leaves jobs untouched, so do not build or release images used only by jobs.
+    let active_decision = |i: usize| -> bool {
+        if !matches!(mode, Mode::Canary { .. }) {
+            return true;
+        }
+        ws.iter()
+            .enumerate()
+            .any(|(w_idx, d)| by_workload[w_idx] == i && !d.is_job())
+    };
     let rebuild: Vec<Option<&BuildConfig>> = decisions
         .iter()
         .zip(&owners)
         .enumerate()
-        .map(|(i, (dec, owner))| match (&owner.artifact, &dec.image) {
-            _ if resolutions[i].promoted.is_some() => None,
-            (Artifact::Build(cfg), img)
-                if args.force_build || cfg.rebuild_always || !img.is_exact() =>
-            {
-                Some(cfg)
+        .map(|(i, (dec, owner))| {
+            if !active_decision(i) {
+                return None;
             }
-            _ => None,
+            match (&owner.artifact, &dec.image) {
+                _ if resolutions[i].promoted.is_some() => None,
+                (Artifact::Build(cfg), img)
+                    if args.force_build || cfg.rebuild_always || !img.is_exact() =>
+                {
+                    Some(cfg)
+                }
+                _ => None,
+            }
         })
         .collect();
     let mut existing_images: Vec<Option<String>> = Vec::new();
     for (i, dec) in decisions.iter().enumerate() {
+        if !active_decision(i) {
+            existing_images.push(Some(String::new()));
+            continue;
+        }
         existing_images.push(match (&owners[i].artifact, &dec.image) {
             _ if rebuild[i].is_some() => None,
             (Artifact::Image { origin, .. }, ImagePlan::Unresolved { reference, reason }) => {
@@ -655,23 +698,29 @@ pub async fn run(
                 progress: p,
                 poll: PollConfig::default(),
             };
+            let builder = &builder;
             let package = owner.image_package();
-            let inputs = BuildInputs {
-                project: &owner.project,
-                region: &owner.region,
-                app: &package,
-                stage: &owner.stage,
-                config: cfg,
-                source,
-                image_checked: dec.build.as_ref().and_then(|b| b.will_build) == Some(true),
-                timeout: args.build_timeout,
-                force: args.force_build || cfg.rebuild_always,
-            };
+            let initial_checked = dec.build.as_ref().and_then(|b| b.will_build) == Some(true);
             Ok(Some(
-                with_retry(&retry, p, "build image", |_| builder.build(&inputs)).await?,
+                with_retry(&retry, p, "build image", |attempt| {
+                    let inputs = BuildInputs {
+                        project: &owner.project,
+                        region: &owner.region,
+                        app: &package,
+                        stage: &owner.stage,
+                        config: cfg,
+                        source,
+                        image_checked: attempt == 1 && initial_checked,
+                        timeout: args.build_timeout,
+                        force: args.force_build || cfg.rebuild_always,
+                    };
+                    async move { builder.build(&inputs).await }
+                })
+                .await?,
             ))
         }
     }));
+    let has_builds = rebuild.iter().any(Option::is_some);
     let joined = tokio::try_join!(builds, provision);
     let saved = {
         let _writing = held.writing(&holder.d.service_name()).await;
@@ -685,9 +734,18 @@ pub async fn run(
         )
         .await
     };
-    let (built, (done, pinned)) = joined?;
+    let (built, (done, pinned)) = joined.map_err(|e| {
+        if has_builds && e.kind != ErrorKind::Build {
+            e.hint("a build still running continues in Cloud Build; the next deploy reuses its image")
+        } else {
+            e
+        }
+    })?;
     saved?;
     steps.extend(done);
+    let project_tag_just_bound = steps
+        .iter()
+        .any(|s| s.step.starts_with("project tag") && s.outcome == StepOutcome::Changed);
     let images: Vec<String> = (0..decisions.len())
         .map(|i| match (&built[i], &existing_images[i]) {
             (Some(out), _) => Ok(out.pinned.clone()),
@@ -696,17 +754,23 @@ pub async fn run(
         })
         .collect::<Result<_>>()?;
     let mut images = images;
-    let releases = apply_releases(
-        &ar,
-        &push,
-        &retry,
-        p,
-        &release_request,
-        &resolutions,
-        &owners,
-        &mut images,
-    )
-    .await?;
+    let releases = if matches!(mode, Mode::Canary { .. })
+        && ws.iter().all(|d| d.is_job())
+    {
+        Vec::new()
+    } else {
+        apply_releases(
+            &ar,
+            &push,
+            &retry,
+            p,
+            &release_request,
+            &resolutions,
+            &owners,
+            &mut images,
+        )
+        .await?
+    };
 
     // 5. Services, then jobs.
     let record = grant_record(&recorded, &desired_grants, &provisioner.granted(), true);
@@ -744,7 +808,8 @@ pub async fn run(
                     Live::Job(_) => None,
                 };
                 let view = provisioner.for_service(d);
-                let (result, svc, done) = deploy_service(
+                let svc_lease = is_holder(d, holder.d).then_some(&lease);
+                let (result, svc, done) = match deploy_service(
                     &reconciler,
                     &view,
                     d,
@@ -755,9 +820,25 @@ pub async fn run(
                     &mode,
                     &retry,
                     args.adopt,
+                    project_tag_just_bound,
+                    svc_lease,
                     p,
                 )
-                .await?;
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _writing = held.writing(&holder.d.service_name()).await;
+                        let rec = grant_record(
+                            &recorded,
+                            &desired_grants,
+                            &provisioner.granted(),
+                            true,
+                        );
+                        let _ = save_holder(&reconciler, &jrec, &holder, &rec, true, p).await;
+                        return Err(e);
+                    }
+                };
                 steps.extend(done);
                 live_services.push((d, svc));
                 service_results.push(result);
@@ -791,9 +872,16 @@ pub async fn run(
                 p.details(&crate::commands::deploy::change_lines(&job_changes));
                 let name = target.service_name();
                 let is_new = known.is_none();
+                let job_lease = is_holder(d, holder.d).then_some(&lease);
                 let change = with_retry(&retry, p, "deploy job", |attempt| {
-                    let (jrec, spec, target, name) = (&jrec, &spec, &target, &name);
+                    let (jrec, target, name) = (&jrec, &target, &name);
                     let held = &held;
+                    let mut fresh_spec = spec.clone();
+                    if let Some(l) = job_lease
+                        && let Some((k, v)) = l.annotation()
+                    {
+                        fresh_spec.annotations.insert(k, v);
+                    }
                     async move {
                         let (change, op) = {
                             let _writing = held.writing(name).await;
@@ -805,10 +893,13 @@ pub async fn run(
                                 (1, true) => None,
                                 _ => jrec.get(name).await?,
                             };
+                            if let Some(j) = &existing {
+                                held.verify_on(name, &j.annotations)?;
+                            }
                             jrec.start_apply(
                                 &target.parent(),
                                 &target.service_id,
-                                spec,
+                                &fresh_spec,
                                 settings,
                                 existing,
                                 &d.app,
@@ -882,6 +973,9 @@ pub async fn run(
         }
         match provisioner.orphan_schedules().await {
             Ok(left) => removals.extend(left),
+            Err(e) if r.schedules.is_empty() && e.kind == ErrorKind::Prerequisite => {
+                tracing::debug!(error = %e.message, "schedules not checked");
+            }
             Err(e) => p.warn(format!(
                 "could not check for schedules runway created ({}); none deleted",
                 e.message
@@ -901,6 +995,11 @@ pub async fn run(
         }
         post.extend(removals);
     }
+    let deployed_ref = live_services
+        .first()
+        .map(|(d, _)| *d)
+        .or_else(|| selected.first().copied())
+        .unwrap_or(first);
     let any_url = service_results.iter().find_map(|s| s.url.clone());
     // Custom domains, once the services exist (full deploys; removals only
     // when everything is deployed).
@@ -916,7 +1015,7 @@ pub async fn run(
             &report,
         )
         .await
-        .map_err(|e| after_rollout(e, first, any_url.as_deref()))
+        .map_err(|e| after_rollout(e, deployed_ref, any_url.as_deref()))
         .map(|done| steps.extend(done))?;
     }
     if !post.is_empty() {
@@ -926,7 +1025,7 @@ pub async fn run(
                 let _writing = held.writing(&holder.d.service_name()).await;
                 let record = grant_record(&recorded, &desired_grants, &provisioner.granted(), true);
                 let _ = save_holder(&reconciler, &jrec, &holder, &record, true, p).await;
-                return Err(after_rollout(e, first, any_url.as_deref()));
+                return Err(after_rollout(e, deployed_ref, any_url.as_deref()));
             }
         }
     }
@@ -945,7 +1044,7 @@ pub async fn run(
             save_holder(&reconciler, &jrec, &holder, &final_record, true, p).await
         })
         .await
-        .map_err(|e| after_rollout(e, first, any_url.as_deref()))?;
+        .map_err(|e| after_rollout(e, deployed_ref, any_url.as_deref()))?;
     }
     if everything && full {
         for o in crate::commands::undeploy::orphan_workloads(r, &run_client, &jobs_client).await? {
@@ -989,7 +1088,7 @@ pub async fn run(
             }
         })
         .await
-        .map_err(|e| after_rollout(e, first, any_url.as_deref()))?;
+        .map_err(|e| after_rollout(e, deployed_ref, any_url.as_deref()))?;
     }
 
     let result = StackResult {
@@ -1010,10 +1109,14 @@ pub async fn run(
         OutputFormat::Text => print_text(p, &result),
     }
     if result.services.iter().any(|s| s.url.is_none()) {
-        return Err(Error::new(
+        let mut e = Error::new(
             ErrorKind::Deploy,
             "a service is ready but reported no URL",
-        ));
+        );
+        if ctx.output == OutputFormat::Json {
+            e = e.reported();
+        }
+        return Err(e);
     }
     Ok(())
     }
@@ -1036,6 +1139,8 @@ async fn deploy_service(
     mode: &Mode,
     retry: &RetryConfig,
     adopt: bool,
+    project_tag_just_bound: bool,
+    lease: Option<&crate::lease::Guard>,
     p: &Progress,
 ) -> Result<(ServiceResult, Service, Vec<StepResult>)> {
     let name = d.service_name();
@@ -1055,13 +1160,19 @@ async fn deploy_service(
         ));
         let held = view.held();
         with_retry(retry, p, "create the service", |attempt| {
-            let (name, placeholder, held) = (&name, &placeholder, &held);
+            let (name, held) = (&name, &held);
+            let mut spec = placeholder.clone();
+            if let Some(l) = lease
+                && let Some((k, v)) = l.annotation()
+            {
+                spec.annotations.insert(k, v);
+            }
             async move {
                 roll_out(
                     reconciler,
                     d,
                     name,
-                    placeholder,
+                    &spec,
                     if attempt == 1 { Some(None) } else { None },
                     false,
                     held,
@@ -1100,7 +1211,8 @@ async fn deploy_service(
         (None, _) => format!("Creating Cloud Run service {}", d.service_id),
         (Some(_), _) => format!("Updating Cloud Run service {}", d.service_id),
     });
-    let tag_just_bound = steps.iter().any(|x| x.outcome == StepOutcome::Changed);
+    let tag_just_bound =
+        project_tag_just_bound || steps.iter().any(|x| x.outcome == StepOutcome::Changed);
     let held = view.held();
     let is_new = existing.is_none();
     let (applied, svc, changes) = with_retry(retry, p, "deploy service", |attempt| {
@@ -1111,9 +1223,15 @@ async fn deploy_service(
         } else {
             None
         };
-        let (name, base_spec, held) = (&name, &base_spec, &held);
+        let (name, held) = (&name, &held);
+        let mut fresh_spec = base_spec.clone();
+        if let Some(l) = lease
+            && let Some((k, v)) = l.annotation()
+        {
+            fresh_spec.annotations.insert(k, v);
+        }
         async move {
-            roll_out(reconciler, d, name, base_spec, known, adopt, held, p)
+            roll_out(reconciler, d, name, &fresh_spec, known, adopt, held, p)
                 .await
                 .map_err(|mut e| {
                     if tag_just_bound && e.permanent && e.message.contains("constraints/") {
@@ -1365,5 +1483,37 @@ fn print_text(p: &Progress, r: &StackResult) {
         }
     }
     s.push_str(&sm::steps(&c, &r.steps));
+    match &r.traffic_mode {
+        Mode::Canary { .. }
+            if r.services
+                .iter()
+                .any(|svc| svc.change != ServiceChange::Created) =>
+        {
+            s.push_str(&format!(
+                "\n{} runway traffic --stage {} --promote\n",
+                c.bold("Promote:"),
+                r.stage
+            ));
+        }
+        Mode::Preview { tag } => {
+            s.push_str(&format!(
+                "\n{} runway preview delete --stage {} {tag} --yes\n",
+                c.bold("Clean up:"),
+                r.stage
+            ));
+        }
+        _ => {}
+    }
+    if let Some(svc) = r
+        .services
+        .iter()
+        .find(|svc| !svc.public && !svc.iap && svc.url.is_some())
+        && let Some(u) = &svc.url
+    {
+        s.push_str(&format!(
+            "\n{} curl -H \"Authorization: Bearer $(gcloud auth print-identity-token)\" {u}\n",
+            c.bold("Try it:")
+        ));
+    }
     print!("{s}");
 }

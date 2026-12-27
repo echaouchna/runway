@@ -88,6 +88,14 @@ pub fn to_line(e: &LogEntry) -> LogLine {
         .resource
         .as_ref()
         .and_then(|r| r.labels.get("revision_name").cloned())
+        .or_else(|| {
+            e.labels
+                .get("run.googleapis.com/execution_name")
+                .map(|exec| match e.labels.get("run.googleapis.com/task_index") {
+                    Some(idx) if !idx.is_empty() => format!("{exec}#{idx}"),
+                    _ => exec.clone(),
+                })
+        })
         .unwrap_or_default();
     let message = match &e.payload {
         Some(log_entry::Payload::TextPayload(t)) => t.trim_end().to_string(),
@@ -187,7 +195,11 @@ impl SeenIds {
     const CAPACITY: usize = 5000;
 
     /// Records `id`; returns false if it was already present.
+    /// Empty IDs are never deduplicated so entries without an `insert_id` are not dropped.
     pub fn insert(&mut self, id: &str) -> bool {
+        if id.is_empty() {
+            return true;
+        }
         if self.set.contains(id) {
             return false;
         }
@@ -202,6 +214,12 @@ impl SeenIds {
     }
 }
 
+/// Parses an RFC 3339 timestamp string for chronological comparison (never
+/// compare variable-precision RFC 3339 strings lexicographically).
+fn parse_ts(s: &str) -> Option<Timestamp> {
+    s.parse::<Timestamp>().ok()
+}
+
 /// Follows logs: polls for entries newer than the last one seen until cancelled.
 pub async fn follow(
     client: &LoggingServiceV2,
@@ -210,20 +228,43 @@ pub async fn follow(
     mut seen: SeenIds,
     mut emit: impl FnMut(&LogLine),
 ) -> Result<()> {
+    let mut last_parsed = parse_ts(&last_ts);
+    let mut consecutive_errors = 0u32;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
-        let filter = service_filter_after(q, &last_ts);
-        let lines = fetch(client, &q.project, &filter, 1000).await?;
+        // Look back 5s so out-of-order ingestion across instances is not missed;
+        // `seen` deduplicates entries already emitted.
+        let query_since = match last_parsed {
+            Some(ts) => format_rfc3339_micros(ts - jiff::SignedDuration::from_secs(5)),
+            None if !last_ts.is_empty() => last_ts.clone(),
+            None => format_rfc3339_micros(Timestamp::now() - jiff::SignedDuration::from_secs(5)),
+        };
+        let filter = service_filter_after(q, &query_since);
+        let lines = match fetch(client, &q.project, &filter, 1000).await {
+            Ok(l) => {
+                consecutive_errors = 0;
+                l
+            }
+            Err(e) if !e.permanent && consecutive_errors < 5 => {
+                consecutive_errors += 1;
+                tracing::warn!(error = %e.message, "transient Cloud Logging error; will retry");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for l in lines {
             if !seen.insert(&l.insert_id) {
                 continue;
             }
             emit(&l);
-            if l.timestamp > last_ts {
-                last_ts = l.timestamp.clone();
+            if let Some(ts) = parse_ts(&l.timestamp)
+                && last_parsed.is_none_or(|prev| ts > prev)
+            {
+                last_parsed = Some(ts);
+                last_ts = format_rfc3339_micros(ts);
             }
         }
     }
@@ -303,6 +344,8 @@ mod tests {
     #[test]
     fn seen_ids_dedup_and_evict() {
         let mut s = SeenIds::default();
+        assert!(s.insert(""));
+        assert!(s.insert(""), "empty insert_ids must not deduplicate");
         assert!(s.insert("a"));
         assert!(!s.insert("a"));
         for i in 0..SeenIds::CAPACITY {
@@ -310,6 +353,13 @@ mod tests {
         }
         assert!(s.insert("a"), "oldest ids are evicted");
         assert_eq!(s.set.len(), SeenIds::CAPACITY);
+
+        let job_res = MonitoredResource::new().set_labels([("job_name", "migrate-dev")]);
+        let job_entry = LogEntry::new()
+            .set_resource(job_res)
+            .set_labels([("run.googleapis.com/execution_name", "migrate-dev-abcde")])
+            .set_text_payload("migrating");
+        assert_eq!(to_line(&job_entry).revision, "migrate-dev-abcde");
     }
 
     #[test]

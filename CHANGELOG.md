@@ -307,6 +307,67 @@ migration notes.
 
 ### Fixed
 
+- **Security (`osv-scanner`).** Updated `serde_json` from `1.0.154` to `1.0.157`
+  to resolve `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650` and `RUSTSEC-2026-0659`.
+- **Safe `--only`, `undeploy`, IAM and ownership guardrails.**
+  - Non-existent `--only <typo>` names no longer fall back to matching a
+    `source: .` workload; `normalize_path` now collapses `..` so `--only`
+    works with `../` build contexts.
+  - `undeploy --delete-images` refuses to delete an Artifact Registry package
+    shared with another stage defined in `runway.yaml`.
+  - `undeploy` now deletes the holder service/job before revoking its runtime
+    service account and revokes implied secret/volume grants alongside explicit
+    roles; full `undeploy` also cleans up orphan Cloud Scheduler jobs.
+  - `still_wanted` and `merge_removals` now compare IAP members
+    case-insensitively (per service) and normalize BigQuery dataset roles,
+    preventing accidental over-revocation and dropped multi-service IAP
+    revocations.
+  - Custom domains enforce ownership checks on LB proxies, redirect maps,
+    forwarding rules and Certificate Manager resources, paginate all cleanup
+    list calls, surface certificate provisioning errors and DNS 400 errors,
+    and poll briefly for newly created domain mapping DNS records.
+- **Rollouts, leases, Ctrl-C, builds and logs.**
+  - Traffic-only updates and rollbacks no longer fail after a previous failed
+    revision; `observed_generation < generation` is treated as reconciling;
+    `execution_environment` auto-selected by Cloud Run no longer produces a
+    phantom diff when unset.
+  - Long waits (LROs, lease waiting, tag propagation, undeploy) now honour
+    Ctrl-C cleanly so leases are released instead of hanging or leaking.
+    First-deploy lease timestamps are refreshed at rollout time, `unlock`
+    between renewal ticks is detected before writing, and reserved GCP
+    annotations are stripped before annotation-only updates.
+  - Cross-project `build_service_account` uses the account's own project,
+    build retries re-check for existing images, `--force-build` never attaches
+    to old completed builds, timed-out builds fail fast without retrying 3x,
+    and streaming registry layer copies no longer hit the 60s request timeout.
+  - `logs --follow` compares parsed RFC 3339 timestamps instead of strings,
+    adds a 5s ingestion-lag lookback with transient error retry, does not drop
+    entries with empty `insert_id`, and shows Cloud Run job execution/task IDs.
+- **Config resolution, `plan`, `doctor`, `explain`, `describe`, `init` and CLI UX.**
+  - Removing all workloads in a stage with `null` now returns a validation
+    error instead of panicking; stage overrides can clear inherited optional
+    blocks (`vpc`, `health_check`, `bootstrap`, `preview_domain`, `domains`,
+    `iap`, `identity`, `otel_collector`, `cloud_sql`, `custom_audiences`,
+    `invokers`, `service`, `vars`) with `null`; `rebuild: always` and
+    cross-layer `dockerfile`/`builder` overrides now work; app `command`/`args`
+    and `identity.roles[].role` interpolate variables; workflow error messages
+    include `${runway.…}` and YAML comments are ignored when scanning workflow
+    sources.
+  - `plan` supports `--tag`/`--tag-rc`, checks promoted commits on
+    `promote.from` stages, tolerates disabled Cloud Run API when
+    `enable_apis: true` in stack plans, and marks plans non-exact when checks
+    cannot be completed.
+  - `doctor` checks permissions across all selected workloads (including jobs,
+    schedules, managed secrets, sidecar secrets, and private-service invokers)
+    and aligns unpinned secret checks with `deploy`.
+  - Fixed `runway traffic --help` `--set` example (not routing 100% to canary),
+    `preview delete`/`undeploy --preview` protecting `canary` tags and using
+    stage `preview_basis`, `preview prune --no-fetch` staying offline,
+    consistent JSON output (no double JSON on failed `run-job`/`run-workflow`/
+    `deploy`, stable root type in `preview`), `explain` bare topics
+    (`start`/`layers`/`names`), TUI search/Ctrl-C/`n`/`f`/help fixes,
+    `describe` showing job identity/secrets/env, `init` next-steps and
+    `--config`/`--dir`/empty-env fixes, and recursive xonsh completions.
 - **Lease lost during a slow rollout.** Updating `runway.dev/lease` waited for
   the Cloud Run long-running operation to finish; while a revision rollout was
   in progress, that LRO stayed pending until the revision became ready,

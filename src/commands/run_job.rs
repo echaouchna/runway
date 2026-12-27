@@ -24,6 +24,8 @@ struct RunResult {
     succeeded_tasks: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed_tasks: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancelled_tasks: Option<i32>,
     #[serde(skip_serializing_if = "String::is_empty")]
     log_uri: String,
 }
@@ -77,6 +79,12 @@ pub async fn run(ctx: &Context, args: RunJobArgs) -> Result<()> {
         .metadata
         .as_ref()
         .and_then(|m| m.to_msg::<Execution>().ok())
+        .or_else(|| match &op.result {
+            Some(google_cloud_longrunning::model::operation::Result::Response(r)) => {
+                r.to_msg::<Execution>().ok()
+            }
+            _ => None,
+        })
         .map(|e| e.name)
         .unwrap_or_default();
     let short = execution
@@ -84,26 +92,39 @@ pub async fn run(ctx: &Context, args: RunJobArgs) -> Result<()> {
         .next()
         .unwrap_or(&execution)
         .to_string();
-    p.success(format!("started {short}"));
+    if short.is_empty() {
+        p.success(format!("started {}", d.service_id));
+    } else {
+        p.success(format!("started {short}"));
+    }
     let mut result = RunResult {
         job: d.service_id.clone(),
         execution: short.clone(),
         state: "started",
         succeeded_tasks: None,
         failed_tasks: None,
+        cancelled_tasks: None,
         log_uri: String::new(),
     };
-    if args.wait && !execution.is_empty() {
+    if args.wait {
+        if execution.is_empty() {
+            return Err(Error::internal(
+                "Cloud Run started the job but did not return an execution name to wait on",
+            ));
+        }
         let executions = build_client!(Executions, session)?;
         let done = wait(&executions, &execution, args.timeout, p).await?;
         result.succeeded_tasks = Some(done.succeeded_count);
         result.failed_tasks = Some(done.failed_count);
+        if done.cancelled_count > 0 {
+            result.cancelled_tasks = Some(done.cancelled_count);
+        }
         result.log_uri = done.log_uri.clone();
         let ok = done.failed_count == 0 && done.cancelled_count == 0;
         result.state = if ok { "succeeded" } else { "failed" };
         print(ctx, &result);
         if !ok {
-            return Err(Error::new(
+            let mut err = Error::new(
                 ErrorKind::Deploy,
                 format!(
                     "{short} failed: {} task(s) failed, {} cancelled",
@@ -114,7 +135,11 @@ pub async fn run(ctx: &Context, args: RunJobArgs) -> Result<()> {
                 "logs: runway logs --stage {} --only {}",
                 d.stage,
                 d.name()
-            )));
+            ));
+            if ctx.output == OutputFormat::Json {
+                err = err.reported();
+            }
+            return Err(err);
         }
         return Ok(());
     }
@@ -129,7 +154,12 @@ fn print(ctx: &Context, r: &RunResult) {
             let p = crate::style::out();
             println!("{} {}: {}", p.bold(&r.job), r.execution, r.state);
             if let (Some(s), Some(f)) = (r.succeeded_tasks, r.failed_tasks) {
-                println!("  tasks: {s} succeeded, {f} failed");
+                match r.cancelled_tasks {
+                    Some(c) if c > 0 => {
+                        println!("  tasks: {s} succeeded, {f} failed, {c} cancelled")
+                    }
+                    _ => println!("  tasks: {s} succeeded, {f} failed"),
+                }
             }
             if !r.log_uri.is_empty() {
                 println!("  logs: {}", p.cyan(&r.log_uri));

@@ -321,6 +321,7 @@ pub fn api_error(e: GaxError, action: &str) -> Error {
             ErrorKind::Prerequisite,
             format!("authentication failed while {action}: {message}"),
         )
+        .permanent()
         .hint(ADC_HINT);
     }
     if let Some((r, extra)) = &reason
@@ -331,6 +332,7 @@ pub fn api_error(e: GaxError, action: &str) -> Error {
             ErrorKind::Prerequisite,
             format!("{api} is not enabled while {action}: {message}"),
         )
+        .permanent()
         .hint(format!(
             "enable it with `gcloud services enable {api}` and retry"
         ));
@@ -349,9 +351,20 @@ pub fn api_error(e: GaxError, action: &str) -> Error {
         if constraint == "constraints/run.allowedIngress" {
             err = err.hint("set the service's `ingress` in runway.yaml (`service.ingress`, or `services.<name>.ingress`) to a value the policy allows (usually `internal` or `internal-and-cloud-load-balancing`)");
         }
+        let project_flag = message
+            .split("projects/")
+            .nth(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect::<String>()
+            })
+            .filter(|p| !p.is_empty())
+            .map(|p| format!(" --project {p}"))
+            .unwrap_or_default();
         return err
             .hint(format!(
-                "inspect the policy: gcloud org-policies describe {} --project <project> --effective",
+                "inspect the policy: gcloud org-policies describe {}{project_flag} --effective",
                 constraint.trim_start_matches("constraints/")
             ))
             .with_source(e);
@@ -374,7 +387,19 @@ pub fn api_error(e: GaxError, action: &str) -> Error {
             ErrorKind::NotFound,
             format!("not found while {action}: {message}"),
         ),
-        Some(Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange) => Error::new(
+        Some(Code::InvalidArgument | Code::OutOfRange) => {
+            let mut err = Error::new(
+                ErrorKind::Deploy,
+                format!("Google Cloud rejected the request while {action}: {message}"),
+            );
+            // Newly created service accounts can briefly return INVALID_ARGUMENT
+            // ("does not exist") while IAM propagates globally.
+            if !message.to_ascii_lowercase().contains("does not exist") {
+                err = err.permanent();
+            }
+            err
+        }
+        Some(Code::FailedPrecondition) => Error::new(
             ErrorKind::Deploy,
             format!("Google Cloud rejected the request while {action}: {message}"),
         ),

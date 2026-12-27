@@ -178,6 +178,7 @@ impl Reconciler<'_> {
             if svc.annotations.get(key).map(String::as_str) == value {
                 return Ok(());
             }
+            svc.annotations.retain(|k, _| !run::is_reserved_key(k));
             match value {
                 Some(v) => svc.annotations.insert(key.into(), v.into()),
                 None => svc.annotations.remove(key),
@@ -386,6 +387,21 @@ impl Reconciler<'_> {
 
     /// Waits for the operation (if known) and for the service to finish reconciling.
     pub async fn wait_ready(&self, name: &str, applied: &Applied) -> Result<Service> {
+        self.wait_ready_inner(name, applied, false).await
+    }
+
+    /// Waits for a traffic-only or service-level update (no new revision
+    /// created) to finish reconciling, ignoring a stale failed revision.
+    pub async fn wait_ready_service_only(&self, name: &str, applied: &Applied) -> Result<Service> {
+        self.wait_ready_inner(name, applied, true).await
+    }
+
+    async fn wait_ready_inner(
+        &self,
+        name: &str,
+        applied: &Applied,
+        service_only: bool,
+    ) -> Result<Service> {
         let mut poller = Poller::new(self.poll, self.timeout);
         let mut op_done = applied.operation.is_none();
         let mut op_error: Option<String> = None;
@@ -430,7 +446,11 @@ impl Reconciler<'_> {
                 }
             }
             if let Some(svc) = svc {
-                let r = run::readiness(&svc);
+                let r = if service_only {
+                    run::readiness_service_only(&svc)
+                } else {
+                    run::readiness(&svc)
+                };
                 if let Readiness::Reconciling { message } = &r
                     && message != &last_msg
                 {
@@ -529,7 +549,14 @@ impl Reconciler<'_> {
         if lower.contains("image") && (lower.contains("not found") || lower.contains("denied")) {
             e = e.hint("the Cloud Run service agent must be able to pull the image (roles/artifactregistry.reader on the repository for cross-project images)");
         }
-        e = e.hint("inspect application logs with `runway logs --stage <stage> --since 15m`");
+        let stage = svc
+            .labels
+            .get(crate::naming::LABEL_STAGE)
+            .map(String::as_str)
+            .unwrap_or("<stage>");
+        e = e.hint(format!(
+            "inspect application logs with `runway logs --stage {stage} --since 15m`"
+        ));
         if let Some(u) = log_uri {
             e = e.hint(format!("revision logs: {u}"));
         }

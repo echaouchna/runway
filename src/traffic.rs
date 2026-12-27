@@ -102,6 +102,11 @@ impl Current {
         if let Some(e) = self.pinned().into_iter().find(|e| e.tag == name) {
             return Some(e.target);
         }
+        if let Ok(tag) = preview_tag(name, service_id)
+            && let Some(e) = self.pinned().into_iter().find(|e| e.tag == tag)
+        {
+            return Some(e.target);
+        }
         let full = if name.starts_with(&format!("{service_id}-")) {
             name.to_string()
         } else {

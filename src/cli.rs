@@ -182,6 +182,15 @@ fn without_help(cmd: clap::Command) -> clap::Command {
         .mut_subcommands(without_help)
 }
 
+/// Stage without `--only` (for commands that name one target positionally,
+/// such as `run-job` and `run-workflow`).
+#[derive(Debug, Args, Clone)]
+pub struct StageOnlyArg {
+    /// Stage to operate on (must be defined under `stages`).
+    #[arg(short, long, env = "RUNWAY_STAGE")]
+    pub stage: String,
+}
+
 #[derive(Debug, Args, Clone)]
 pub struct StageArg {
     /// Stage to operate on (must be defined under `stages`).
@@ -357,8 +366,9 @@ pub struct TrafficArgs {
     /// Send all traffic to the canary revision (deployed with `deploy --traffic`).
     #[arg(long, conflicts_with_all = ["set", "remove_tag"])]
     pub promote: bool,
-    /// Explicit split, repeatable: `--set latest=90 --set canary=10`. Targets are
-    /// `latest`, a tag or a revision name; percentages must add up to 100.
+    /// Explicit split, repeatable: `--set <stable-revision>=90 --set canary=10`.
+    /// Targets are `latest`, a tag or a revision name; percentages must add up
+    /// to 100. (Note: after `deploy --traffic`, `latest` points to the canary.)
     #[arg(long, value_name = "TARGET=PERCENT", conflicts_with = "remove_tag")]
     pub set: Vec<String>,
     /// Remove a tag and its URL (for example a merged branch's preview), repeatable.
@@ -464,7 +474,7 @@ pub struct InitArgs {
 #[derive(Debug, Args)]
 pub struct RunJobArgs {
     #[command(flatten)]
-    pub stage: StageArg,
+    pub stage: StageOnlyArg,
     /// The job (a key of `jobs`).
     pub name: String,
     /// Wait until the execution finishes, and fail if it fails.
@@ -478,7 +488,7 @@ pub struct RunJobArgs {
 #[derive(Debug, Args)]
 pub struct RunWorkflowArgs {
     #[command(flatten)]
-    pub stage: StageArg,
+    pub stage: StageOnlyArg,
     /// The workflow (a key of `workflows`).
     pub name: String,
     /// JSON argument of the execution, e.g. `{"full": true}`.
@@ -508,7 +518,7 @@ pub struct DoctorArgs {
 #[derive(Debug, Args)]
 pub struct PlanArgs {
     #[command(flatten)]
-    pub stage: StageArg,
+    pub stage: DeployStageArg,
     /// Deploy this image instead of the configured image or source build.
     #[arg(long)]
     pub image: Option<String>,
@@ -518,12 +528,18 @@ pub struct PlanArgs {
     /// Deploy without sending traffic: the new revision only gets its own URL
     /// (`https://NAME---SERVICE-...run.app`). NAME is typically the branch
     /// (`feature/login` becomes the tag `feature-login`).
-    #[arg(long, value_name = "NAME", conflicts_with = "traffic")]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["traffic", "tag", "tag_rc"])]
     pub preview: Option<String>,
     /// Canary: send PERCENT of the traffic to the new revision (tagged
-    /// `canary`); finish with `runway traffic --promote`.
-    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u32).range(1..=99))]
+    /// `canary`); finish with `runway traffic --stage <stage> --promote`.
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u32).range(1..=99), conflicts_with_all = ["tag", "tag_rc"])]
     pub traffic: Option<u32>,
+    /// Plan a release deploy (tag with the latest version of the changelog).
+    #[arg(long, conflicts_with = "tag_rc")]
+    pub tag: bool,
+    /// Plan a release-candidate deploy (next X.Y.Z-RCn of the changelog version).
+    #[arg(long)]
+    pub tag_rc: bool,
 }
 
 /// Waiting for other runway runs on the stage (see [`crate::lease`]).
@@ -569,11 +585,11 @@ pub struct DeployArgs {
     /// Deploy without sending traffic: the new revision only gets its own URL
     /// (`https://NAME---SERVICE-...run.app`). NAME is typically the branch
     /// (`feature/login` becomes the tag `feature-login`).
-    #[arg(long, value_name = "NAME", conflicts_with = "traffic")]
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["traffic", "tag", "tag_rc"])]
     pub preview: Option<String>,
     /// Canary: send PERCENT of the traffic to the new revision (tagged
-    /// `canary`); finish with `runway traffic --promote`.
-    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u32).range(1..=99))]
+    /// `canary`); finish with `runway traffic --stage <stage> --promote`.
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u32).range(1..=99), conflicts_with_all = ["tag", "tag_rc"])]
     pub traffic: Option<u32>,
     /// Retries per failed step (overrides `retry.attempts`; 0 disables retries).
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=19))]
@@ -655,6 +671,8 @@ pub fn config_path(arg: Option<&std::path::Path>) -> PathBuf {
 pub struct Context {
     /// Resolved configuration file (see [`config_path`]).
     pub config: PathBuf,
+    /// Explicit `--config` file path (used by `init` when given).
+    pub config_explicit: Option<PathBuf>,
     /// File name given explicitly with `--config` (used by `init`).
     pub config_name: Option<String>,
     /// `--impersonate-service-account` / `RUNWAY_IMPERSONATE_SERVICE_ACCOUNT`.
@@ -665,14 +683,18 @@ pub struct Context {
 
 pub async fn run(cli: Cli) -> Result<()> {
     crate::style::init(cli.color, cli.output == OutputFormat::Json);
-    let config_name = cli
+    let config_explicit = cli
         .config
         .as_deref()
         .filter(|p| !p.is_dir())
+        .map(std::path::Path::to_path_buf);
+    let config_name = config_explicit
+        .as_deref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
     let ctx = Context {
         config: config_path(cli.config.as_deref()),
+        config_explicit,
         config_name,
         impersonate: cli.impersonate_service_account,
         output: cli.output,

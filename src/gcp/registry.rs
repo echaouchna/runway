@@ -60,6 +60,8 @@ pub fn latest_semver(tags: &[String]) -> Option<String> {
 
 pub struct RegistryClient {
     http: reqwest::Client,
+    /// Client without a short total timeout, for streaming large image layers.
+    stream_http: reqwest::Client,
     google_token: Option<String>,
     /// Overrides `https://{host}` (tests only).
     base_url: Option<String>,
@@ -67,8 +69,14 @@ pub struct RegistryClient {
 
 impl RegistryClient {
     pub fn new(http: reqwest::Client, google_token: Option<String>) -> Self {
+        let stream_http = reqwest::Client::builder()
+            .user_agent(concat!("runway/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| http.clone());
         Self {
             http,
+            stream_http,
             google_token,
             base_url: None,
         }
@@ -251,6 +259,8 @@ impl RegistryClient {
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(';').next().unwrap_or(v).trim())
+            .filter(|v| !v.is_empty())
             .unwrap_or("application/vnd.oci.image.manifest.v1+json")
             .to_string();
         let body = resp
@@ -362,13 +372,13 @@ impl RegistryClient {
         upload.push_str(&format!("digest={digest}"));
         let get = format!("{}/v2/{}/blobs/{digest}", self.base(src), src.repository);
         let layer = self
-            .authed(self.http.get(&get), src, &get)
+            .authed(self.stream_http.get(&get), src, &get)
             .send()
             .await
             .map_err(|e| ResolveError::Other(format!("cannot reach registry: {e}")))?;
         let layer = check(layer, "reading a layer").await?;
         let mut put = self
-            .http
+            .stream_http
             .put(&upload)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
         if let Some(len) = layer.content_length() {
@@ -451,10 +461,21 @@ impl DigestResolver for RegistryClient {
         if let Some(t) = self.google_token_for(image, &url) {
             req = req.bearer_auth(t);
         }
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| ResolveError::Other(format!("cannot reach registry: {e}")))?;
+        if resp.status() == StatusCode::UNAUTHORIZED
+            && let Some(token) = self.challenge_token(resp.headers(), image).await?
+        {
+            resp = self
+                .http
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| ResolveError::Other(format!("cannot reach registry: {e}")))?;
+        }
         match resp.status() {
             s if s.is_success() => {}
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -501,6 +522,19 @@ impl DigestResolver for RegistryClient {
             resp = self
                 .request(reqwest::Method::HEAD, &url, auth.as_deref())
                 .await?;
+        }
+        if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
+            resp = self
+                .request(reqwest::Method::GET, &url, auth.as_deref())
+                .await?;
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && let Some(token) = self.challenge_token(resp.headers(), image).await?
+            {
+                auth = Some(format!("Bearer {token}"));
+                resp = self
+                    .request(reqwest::Method::GET, &url, auth.as_deref())
+                    .await?;
+            }
         }
         match resp.status() {
             StatusCode::NOT_FOUND => return Ok(None),
