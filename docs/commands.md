@@ -37,7 +37,7 @@ and warnings to stderr, so JSON output stays parseable.
 | `runway validate [--stage S]` | Offline validation of all stages. |
 | `runway explain [KEY] [--plain \| --agent]` | Offline: learn `runway.yaml`. In a terminal, a browser of every key (what it does, default, example, rules, docs link), with what your file sets: where each key is set, its resolved value per stage, and validation problems. `/` searches (a key, a word or what you want to do, best matches first), `f` shows only your keys, `n` jumps to the next problem. With a key (`service.vpc`, `services.web.memory`, `stages.prod.service.env`, `variables`), prints it; in a pipe, lists every key; `--agent` prints Markdown for LLMs and coding agents; `-o json` for scripts. See [Learn the configuration](#learn-the-configuration). |
 | `runway doctor --stage S` | Read-only checks: config, ADC principal, project, enabled APIs, deployer permissions (`testIamPermissions`), service accounts and `actAs`, repository, bucket, secrets (version state and accessor grants), ownership of an existing service, and with workflows the permissions to deploy them and their accounts. |
-| `runway plan --stage S [--image I] [--offline] [--preview NAME \| --traffic N]` | Field-level diff against the live service (including the traffic split), image resolution, build and access changes. Makes no mutations. `--offline` contacts nothing. |
+| `runway plan --stage S [--image I] [--offline] [--preview NAME \| --traffic N \| --tag \| --tag-rc]` | Field-level diff against the live service (including the traffic split), image resolution, build and access changes. Makes no mutations. `--offline` contacts nothing. `--tag`/`--tag-rc` plan a release/RC promotion (`--stage` is optional when mapped). |
 | `runway deploy --stage S [--image I] [--timeout 10m] [--build-timeout 20m] [--force-build] [--adopt] [--retries N] [--retry-delay 5s] [--tag \| --tag-rc] [--preview NAME \| --traffic N] [--allow-older] [--wait-timeout 30m \| --no-wait]` | Create the runtime identity and grants, build if needed, create/update, wait for readiness, bind tags, configure IAP, reconcile access, print the URL. `--preview NAME`: no traffic, a URL for the new revision. `--traffic N`: canary with N% of the traffic. `--retries` overrides `retry.attempts` (`--retries 0` disables retries). `--tag`/`--tag-rc`: tag a release (see [Releases](configuration.md#releases)); `--stage` is optional when runway.yaml maps a stage to the flag. Waits while another run holds the stage (`--wait-timeout`, `--no-wait`) and refuses a commit older than the one serving unless `--allow-older` (see [Several runs at once](how-it-works.md#several-runs-at-once)). |
 | `runway preview list\|delete NAME...\|prune --stage S [--yes] [--delete-revisions]` | Branch previews: list them, delete some (by branch or tag), or prune those of branches merged into the base branch or deleted from the remote (`--base`, `--remote`, `--only-merged`, `--no-fetch`). Without `--yes`: dry run. See [Previews](traffic.md#managing-previews). |
 | `runway traffic --stage S [--promote \| --set TARGET=PCT ... \| --remove-tag NAME ...]` | Without options: the split and the tagged URLs. `--promote`: 100% to the canary. `--set`: an explicit split (targets: `latest`, a tag, a revision). `--remove-tag`: drop a preview URL. Writes only the traffic (no new revision). |
@@ -54,10 +54,13 @@ and warnings to stderr, so JSON output stays parseable.
 | `runway describe [--stage S] [--format ascii\|mermaid] [--diagram-only]` | Offline: a diagram of the stack (pure ASCII, or Mermaid wrapped in a code block) and an explanation (build, access, identity, configuration, storage, APIs, deployment order, failure handling). `-o json` returns both. See [Stack diagrams](#stack-diagrams). |
 
 With several services and jobs (see [Configuration](configuration.md#several-services-jobs-and-schedules)),
-every command that takes `--stage` also takes `--only NAME|PATH` (repeat or
-separate with commas; `RUNWAY_ONLY` in CI). `info` and `logs` need it when
-there are several services (`logs` also reads a job's logs); `traffic --set`
-needs it to name one service.
+deployment and inspection commands (`doctor`, `plan`, `deploy`, `info`, `logs`,
+`traffic`, `preview`, `undeploy`, `describe`) also take `--only NAME|PATH`
+(repeat or separate with commas; `RUNWAY_ONLY` in CI). `info` needs it when
+there are several services; `logs` needs it when a stage has more than one
+service or job (e.g. a service and a job); `traffic --set` needs it to name
+one service. (`validate`, `unlock`, `run-job` and `run-workflow` do not take
+`--only`.)
 
 ## Reading doctor output
 
@@ -195,8 +198,9 @@ resolves the tag at revision creation.
 | 6 | Cloud Run rejected the service or the revision is unhealthy |
 | 7 | refused to modify a resource runway does not own |
 | 8 | timed out |
-| 9 | service not found (`info`) |
+| 9 | resource not found (`info`, `traffic`, `preview`, `run-job`, `run-workflow`, `undeploy --preview`) |
 | 130 | interrupted |
 
-With `-o json`, errors are printed to stdout as
-`{"error": {"kind", "message", "hints", "exit_code"}}`.
+With `-o json`, runtime errors are printed to stdout as
+`{"error": {"kind", "message", "hints", "exit_code"}}` (command-line usage
+errors, exit code 2, are written to stderr).

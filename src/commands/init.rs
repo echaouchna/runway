@@ -136,7 +136,8 @@ pub fn sanitize_app_name(raw: &str) -> String {
         s = s.replace("--", "-");
     }
     let s = s
-        .trim_matches(|c: char| c == '-' || c.is_ascii_digit())
+        .trim_start_matches(|c: char| c == '-' || c.is_ascii_digit())
+        .trim_end_matches('-')
         .to_string();
     let mut s: String = s.chars().take(30).collect();
     while s.ends_with('-') {
@@ -172,30 +173,56 @@ pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
     };
     let project = args
         .project
-        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
-        .or_else(|| std::env::var("CLOUDSDK_CORE_PROJECT").ok())
+        .or_else(|| {
+            std::env::var("GOOGLE_CLOUD_PROJECT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("CLOUDSDK_CORE_PROJECT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_else(|| "my-gcp-project".into());
     validate::project_id(&project).map_err(|e| Error::config(format!("--project: {e}")))?;
     validate::region(&args.region).map_err(|e| Error::config(format!("--region: {e}")))?;
 
-    // `runway --config api.yaml init` writes api.yaml.
+    // `runway --config deploy/api.yaml init` writes `deploy/api.yaml` (creating
+    // its parent directory if needed) when `--dir` is the default `.`.
+    let config_target = match (&ctx.config_explicit, args.dir == Path::new(".")) {
+        (Some(explicit), true) => {
+            if let Some(parent) = explicit.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            explicit.clone()
+        }
+        _ => args
+            .dir
+            .join(ctx.config_name.as_deref().unwrap_or("runway.yaml")),
+    };
     let config_name = ctx.config_name.as_deref().unwrap_or("runway.yaml");
-    let mut files: Vec<(&str, String)> = Vec::new();
+    let mut files: Vec<(std::path::PathBuf, String)> = Vec::new();
     let has_dockerfile = args.dir.join("Dockerfile").exists();
     match &args.image {
         Some(image) => {
             ImageRef::parse(image).map_err(|e| Error::config(format!("--image: {e}")))?;
             files.push((
-                config_name,
+                config_target.clone(),
                 image_config(&app, &project, &args.region, image),
             ));
         }
         None => {
-            files.push((config_name, source_config(&app, &project, &args.region)));
+            files.push((
+                config_target.clone(),
+                source_config(&app, &project, &args.region),
+            ));
             if !has_dockerfile {
-                files.push(("main.py", EXAMPLE_MAIN_PY.to_string()));
-                files.push(("Dockerfile", EXAMPLE_DOCKERFILE.to_string()));
-                files.push((".dockerignore", EXAMPLE_DOCKERIGNORE.to_string()));
+                files.push((args.dir.join("main.py"), EXAMPLE_MAIN_PY.to_string()));
+                files.push((args.dir.join("Dockerfile"), EXAMPLE_DOCKERFILE.to_string()));
+                files.push((
+                    args.dir.join(".dockerignore"),
+                    EXAMPLE_DOCKERIGNORE.to_string(),
+                ));
             }
         }
     }
@@ -206,8 +233,7 @@ pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
         app: app.clone(),
         project: project.clone(),
     };
-    for (name, content) in files {
-        let path = args.dir.join(name);
+    for (path, content) in files {
         if write_new(&path, &content)? {
             report.created.push(path.display().to_string());
         } else {
@@ -232,22 +258,39 @@ pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
             }
             println!();
             println!("Next steps:");
-            let wrote_config = report.created.iter().any(|c| c.ends_with(config_name));
-            if wrote_config && project == "my-gcp-project" {
-                println!("  1. Set provider.project in {config_name} (or re-run with --project)");
-            } else {
-                println!("  1. Review {config_name}");
+            let config_disp = config_target.display().to_string();
+            let wrote_config = report.created.iter().any(|c| c == &config_disp);
+            let mut step = 1;
+            if args.dir != Path::new(".") {
+                println!("  {step}. cd {}", args.dir.display());
+                step += 1;
             }
-            println!(
-                "  2. Create the prerequisites (or set `provider.create_build_resources: true`): https://runway.echaouchna.dev/docs/getting-started/#prerequisites"
-            );
-            let flag = if config_name == "runway.yaml" {
-                String::new()
+            if wrote_config && project == "my-gcp-project" {
+                println!("  {step}. Set `provider.project` in {config_disp}");
             } else {
-                format!(" -c {config_name}")
+                println!("  {step}. Review {config_disp}");
+            }
+            step += 1;
+            if args.image.is_some() {
+                println!(
+                    "  {step}. Create the prerequisites (or set `provider.enable_apis: true` and `service.identity.create: true`): https://runway.echaouchna.dev/docs/getting-started/#prerequisites"
+                );
+            } else {
+                println!(
+                    "  {step}. Create the prerequisites (or set `provider.enable_apis: true`, `provider.create_build_resources: true` and `service.identity.create: true`): https://runway.echaouchna.dev/docs/getting-started/#prerequisites"
+                );
+            }
+            step += 1;
+            let flag = match (&ctx.config_explicit, args.dir == Path::new(".")) {
+                (Some(explicit), true) if explicit != Path::new("runway.yaml") => {
+                    format!(" -c {}", explicit.display())
+                }
+                _ if config_name != "runway.yaml" => format!(" -c {config_name}"),
+                _ => String::new(),
             };
-            println!("  3. runway{flag} validate && runway{flag} doctor --stage dev");
-            println!("  4. runway{flag} deploy --stage dev");
+            println!("  {step}. runway{flag} validate && runway{flag} doctor --stage dev");
+            step += 1;
+            println!("  {step}. runway{flag} deploy --stage dev");
         }
     }
     Ok(())
@@ -277,6 +320,7 @@ mod tests {
     #[test]
     fn sanitizes_names() {
         assert_eq!(sanitize_app_name("My_Cool App"), "my-cool-app");
+        assert_eq!(sanitize_app_name("api-v2"), "api-v2");
         assert_eq!(sanitize_app_name("123"), "my-app");
         assert_eq!(sanitize_app_name("2048-game"), "game");
         assert_eq!(sanitize_app_name("runway"), "runway");

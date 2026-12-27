@@ -83,11 +83,21 @@ pub fn desired(
     stage: &str,
     source: String,
     env: BTreeMap<String, String>,
+    existing: Option<&Workflow>,
 ) -> Workflow {
+    let mut merged_labels: BTreeMap<String, String> = existing
+        .map(|e| {
+            e.labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    merged_labels.extend(labels(app, stage, &w.key));
     Workflow::new()
         .set_name(w.name(project))
         .set_description(&w.description)
-        .set_labels(labels(app, stage, &w.key))
+        .set_labels(merged_labels)
         .set_service_account(&w.service_account)
         .set_call_log_level(log_level(w.call_log_level))
         .set_user_env_vars(env)
@@ -288,13 +298,11 @@ pub async fn apply(
         }
     };
     let what = if exists { "updating" } else { "creating" };
-    match tokio::time::timeout(LRO_TIMEOUT, op).await {
-        Err(_) => Err(Error::new(
-            ErrorKind::Timeout,
-            format!("timed out {what} workflow {id}"),
-        )),
-        Ok(Ok(w)) => Ok(w),
-        Ok(Err(e)) => Err(api_error(e, &format!("{what} workflow {id}")).hint(hint)),
+    match crate::poll::with_timeout_ctrl_c(LRO_TIMEOUT, op, &format!("{what} workflow {id}"))
+        .await?
+    {
+        Ok(w) => Ok(w),
+        Err(e) => Err(api_error(e, &format!("{what} workflow {id}")).hint(hint)),
     }
 }
 
@@ -320,14 +328,16 @@ pub async fn delete_owned(client: &Workflows, name: &str, app: &str, stage: &str
         .set_name(name)
         .poller()
         .until_done();
-    match tokio::time::timeout(LRO_TIMEOUT, op).await {
-        Err(_) => Err(Error::new(
-            ErrorKind::Timeout,
-            format!("timed out deleting workflow {}", short(name)),
-        )),
-        Ok(Ok(())) => Ok(true),
-        Ok(Err(e)) if is_not_found(&e) => Ok(false),
-        Ok(Err(e)) => Err(api_error(e, &format!("deleting workflow {}", short(name)))
+    match crate::poll::with_timeout_ctrl_c(
+        LRO_TIMEOUT,
+        op,
+        &format!("deleting workflow {}", short(name)),
+    )
+    .await?
+    {
+        Ok(()) => Ok(true),
+        Err(e) if is_not_found(&e) => Ok(false),
+        Err(e) => Err(api_error(e, &format!("deleting workflow {}", short(name)))
             .hint("the deployer needs workflows.workflows.delete (roles/workflows.editor)")),
     }
 }
@@ -390,7 +400,7 @@ mod tests {
         let w = workflow();
         let urls = [("shop-api-prod".to_string(), "https://a.run.app".to_string())].into();
         let (source, env) = render(&w, &urls).unwrap();
-        let sent = desired(&w, "my-gcp-project", "shop", "prod", source, env);
+        let sent = desired(&w, "my-gcp-project", "shop", "prod", source, env, None);
         assert!(owned(&sent, "shop", "prod") && !owned(&sent, "shop", "dev"));
         assert_eq!(sent.labels["runway-name"], "nightly");
         // Workflows answers with the account's resource name.
@@ -417,7 +427,15 @@ mod tests {
     fn an_environment_variable_too_long_once_rendered_is_refused() {
         let w = workflow();
         let env = [("API_URL".to_string(), "x".repeat(MAX_ENV_DEFINITION_BYTES))].into();
-        let sent = desired(&w, "my-gcp-project", "shop", "prod", String::new(), env);
+        let sent = desired(
+            &w,
+            "my-gcp-project",
+            "shop",
+            "prod",
+            String::new(),
+            env,
+            None,
+        );
         let e = check_rendered(&w, &sent).unwrap_err();
         assert!(
             e.message.contains("workflows.nightly.env.API_URL"),

@@ -33,8 +33,8 @@ pub async fn run(ctx: &Context, args: UnlockArgs) -> Result<()> {
     let report = Report {
         stage: args.stage.clone(),
         holder: r.holder().service_id.clone(),
+        removed: args.yes && !holders.is_empty(),
         holders,
-        removed: args.yes,
     };
     let now = jiff::Timestamp::now();
     match ctx.output {

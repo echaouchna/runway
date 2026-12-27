@@ -116,6 +116,23 @@ pub fn desired_job(spec: &ServiceSpec, j: &JobSettings, existing: Option<&Job>) 
                 .collect()
         })
         .unwrap_or_default();
+    // Keep runway.dev/release when the image did not change (config-only update).
+    if let Some(e) = existing {
+        let same_image = e
+            .template
+            .as_ref()
+            .and_then(|t| t.template.as_ref())
+            .and_then(|t| t.containers.first())
+            .is_some_and(|c| c.image == spec.image);
+        if same_image
+            && !spec
+                .annotations
+                .contains_key(crate::naming::ANNOTATION_RELEASE)
+            && let Some(rel) = e.annotations.get(crate::naming::ANNOTATION_RELEASE)
+        {
+            annotations.insert(crate::naming::ANNOTATION_RELEASE.into(), rel.clone());
+        }
+    }
     annotations.extend(spec.annotations.clone());
     if let Some(e) = existing {
         run::keep_live(&mut annotations, &e.annotations);
@@ -256,20 +273,40 @@ impl JobReconciler<'_> {
     pub async fn wait(&self, operation: &str, job_id: &str) -> Result<()> {
         let mut poller = Poller::new(self.poll, self.timeout);
         loop {
-            let op = self
-                .jobs
-                .get_operation()
-                .set_name(operation)
-                .send()
-                .await
-                .map_err(|e| api_error(e, "reading the Cloud Run operation"))?;
+            let op = match self.jobs.get_operation().set_name(operation).send().await {
+                Ok(op) => op,
+                Err(e) if crate::gcp::is_ambiguous(&e) => match poller.wait().await {
+                    Tick::Continue => continue,
+                    Tick::TimedOut => {
+                        return Err(Error::new(
+                            ErrorKind::Timeout,
+                            format!("Cloud Run job {job_id} is still being applied"),
+                        )
+                        .hint("re-run `runway deploy`: an applied job is detected and kept"));
+                    }
+                    Tick::Cancelled => {
+                        return Err(Error::new(
+                            ErrorKind::Interrupted,
+                            "interrupted while waiting for the job to be applied",
+                        ));
+                    }
+                },
+                Err(e) => return Err(api_error(e, "reading the Cloud Run operation")),
+            };
             if op.done {
                 return match &op.result {
-                    Some(operation::Result::Error(st)) => Err(Error::new(
-                        ErrorKind::Deploy,
-                        format!("Cloud Run job {job_id} was not applied: {}", st.message),
-                    )
-                    .permanent()),
+                    Some(operation::Result::Error(st)) => {
+                        let mut err = Error::new(
+                            ErrorKind::Deploy,
+                            format!("Cloud Run job {job_id} was not applied: {}", st.message),
+                        );
+                        // Only mark non-transient gRPC status codes permanent (not UNAVAILABLE=14,
+                        // DEADLINE_EXCEEDED=4, ABORTED=10, INTERNAL=13).
+                        if !matches!(st.code, 4 | 10 | 13 | 14) {
+                            err = err.permanent();
+                        }
+                        Err(err)
+                    }
                     _ => Ok(()),
                 };
             }
@@ -297,31 +334,43 @@ impl JobReconciler<'_> {
         self.put_annotation(name, key, Some(value)).await
     }
 
-    /// Sets (`Some`) or removes (`None`) one annotation of the job.
+    /// Sets (`Some`) or removes (`None`) one annotation of the job, retrying
+    /// optimistic-concurrency conflicts on a fresh read.
     pub async fn put_annotation(&self, name: &str, key: &str, value: Option<&str>) -> Result<()> {
-        let Some(mut job) = self.get(name).await? else {
-            return Ok(());
-        };
-        if job.annotations.get(key).map(String::as_str) == value {
-            return Ok(());
+        for attempt in 1..=4 {
+            let Some(mut job) = self.get(name).await? else {
+                return Ok(());
+            };
+            if job.annotations.get(key).map(String::as_str) == value {
+                return Ok(());
+            }
+            job.annotations.retain(|k, _| !run::is_reserved_key(k));
+            match value {
+                Some(v) => job.annotations.insert(key.into(), v.into()),
+                None => job.annotations.remove(key),
+            };
+            match self.jobs.update_job().set_job(job).send().await {
+                Ok(op) => return self.wait(&op.name, name).await,
+                Err(e) if crate::gcp::is_concurrency_conflict(&e) && attempt < 4 => {
+                    let wait = Duration::from_millis(200 * (1u64 << (attempt - 1)));
+                    crate::poll::sleep_or_cancel(wait, &format!("retrying update on {name}"))
+                        .await?;
+                    continue;
+                }
+                Err(e) => return Err(api_error(e, &format!("updating Cloud Run job {name}"))),
+            }
         }
-        match value {
-            Some(v) => job.annotations.insert(key.into(), v.into()),
-            None => job.annotations.remove(key),
-        };
-        let op = self
-            .jobs
-            .update_job()
-            .set_job(job)
-            .send()
-            .await
-            .map_err(|e| api_error(e, &format!("updating Cloud Run job {name}")))?;
-        self.wait(&op.name, name).await
+        unreachable!("loop returns")
     }
 
     pub async fn delete(&self, name: &str) -> Result<bool> {
         match self.jobs.delete_job().set_name(name).send().await {
-            Ok(_) => Ok(true),
+            Ok(op) => {
+                if !op.name.is_empty() && !op.done {
+                    self.wait(&op.name, run::short_revision(name)).await?;
+                }
+                Ok(true)
+            }
             Err(e) if is_not_found(&e) => Ok(false),
             Err(e) => Err(api_error(e, &format!("deleting Cloud Run job {name}"))),
         }

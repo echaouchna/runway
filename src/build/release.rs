@@ -76,7 +76,7 @@ pub fn latest_version(changelog: &str) -> Option<String> {
 
 /// RC number for `version` given existing tags: highest `<version>-RC<n>` + 1.
 pub fn next_rc(version: &str, existing: &[String]) -> u32 {
-    let prefix = format!("{version}-rc");
+    let prefix = format!("{}-rc", version.to_ascii_lowercase());
     existing
         .iter()
         .filter_map(|t| {
@@ -91,10 +91,8 @@ pub fn next_rc(version: &str, existing: &[String]) -> u32 {
 }
 
 pub fn rc_number(version: &str, tag: &str) -> Option<u32> {
-    tag.to_ascii_lowercase()
-        .strip_prefix(&format!("{version}-rc"))?
-        .parse()
-        .ok()
+    let prefix = format!("{}-rc", version.to_ascii_lowercase());
+    tag.to_ascii_lowercase().strip_prefix(&prefix)?.parse().ok()
 }
 
 /// Where the app's image lives in Artifact Registry.
@@ -338,6 +336,7 @@ mod tests {
             1,
             "the version is matched as written"
         );
+        assert_eq!(next_rc("V1.4.2", &["v1.4.2-RC2".into()]), 3);
     }
 
     #[test]

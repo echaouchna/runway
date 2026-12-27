@@ -161,16 +161,47 @@ pub fn service_account_email(s: &str) -> Result<(), String> {
         && local
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    let domain_ok = domain.ends_with(".gserviceaccount.com")
+    let domain_ok = domain
+        .strip_suffix(".gserviceaccount.com")
+        .is_some_and(|prefix| {
+            !prefix.is_empty()
+                && !prefix.starts_with('.')
+                && !prefix.ends_with('.')
+                && !prefix.contains("..")
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'))
+        })
         && domain
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'));
+            .strip_suffix(".iam.gserviceaccount.com")
+            .is_none_or(|p| !p.is_empty() && !p.starts_with('.') && !p.ends_with('.'));
     if local_ok && domain_ok {
         Ok(())
     } else {
         Err(format!(
             "`{s}` is not a service account email (expected NAME@PROJECT.iam.gserviceaccount.com)"
         ))
+    }
+}
+
+/// Validates the local account ID of a user-managed service account that runway
+/// will create (GCP requires 6-30 lowercase letters, digits or `-`, starting
+/// with a lowercase letter and not ending with `-`).
+pub fn service_account_id(email: &str) -> Result<(), String> {
+    let local = email.split('@').next().unwrap_or("");
+    let ok = (6..=30).contains(&local.len())
+        && local.starts_with(|c: char| c.is_ascii_lowercase())
+        && !local.ends_with('-')
+        && local
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err(
+            "service account names must be 6-30 lowercase letters, digits or `-`, starting with a letter and not ending with `-`, to be created"
+                .into(),
+        )
     }
 }
 
@@ -216,7 +247,9 @@ const MIB: u64 = 1024 * 1024;
 
 /// Parses a memory limit into bytes.
 pub fn parse_memory_bytes(s: &str) -> Option<u64> {
-    let s = s.trim();
+    if s != s.trim() {
+        return None;
+    }
     let (num, mult) = if let Some(n) = s.strip_suffix("Gi") {
         (n, 1024 * MIB)
     } else if let Some(n) = s.strip_suffix("Mi") {
@@ -228,6 +261,9 @@ pub fn parse_memory_bytes(s: &str) -> Option<u64> {
     } else {
         (s.strip_suffix('M')?, 1_000_000)
     };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let v: u64 = num.parse().ok()?;
     v.checked_mul(mult).filter(|b| *b > 0)
 }
@@ -311,7 +347,12 @@ pub fn secret_name(s: &str) -> Result<(), String> {
 }
 
 pub fn secret_version(s: &str) -> Result<(), String> {
-    if s == "latest" || (s.parse::<u64>().is_ok_and(|v| v > 0) && !s.starts_with('0')) {
+    if s == "latest"
+        || (!s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && !s.starts_with('0')
+            && s.parse::<u64>().is_ok_and(|v| v > 0))
+    {
         Ok(())
     } else {
         Err(format!(
@@ -481,17 +522,23 @@ fn rfc1035_long(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-pub fn volume_name(n: &str) -> Result<(), String> {
-    let ok = !n.is_empty()
-        && n.len() <= 63
-        && n.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && n.chars().next().is_some_and(|c| c.is_ascii_lowercase());
-    if ok {
+/// A Compute Engine / Certificate Manager resource name (RFC 1035: allows `--`).
+pub fn rfc1035_name(what: &str, n: &str) -> Result<(), String> {
+    if rfc1035(n) {
         Ok(())
     } else {
         Err(format!(
-            "volume name `{n}` must start with a lowercase letter and contain only lowercase letters, digits and `-` (max 63)"
+            "{what} `{n}` must start with a lowercase letter, end with a lowercase letter or digit, and contain only lowercase letters, digits and `-` (max 63)"
+        ))
+    }
+}
+
+pub fn volume_name(n: &str) -> Result<(), String> {
+    if rfc1035(n) {
+        Ok(())
+    } else {
+        Err(format!(
+            "volume name `{n}` must start with a lowercase letter, not end with `-`, and contain only lowercase letters, digits and `-` (max 63)"
         ))
     }
 }
@@ -534,12 +581,15 @@ pub fn iam_member(m: &str) -> Result<(), String> {
 
 /// `roles/x`, `projects/p/roles/x` or `organizations/o/roles/x`.
 pub fn role_name(r: &str) -> Result<(), String> {
+    let parts: Vec<&str> = r.split('/').collect();
     let ok = r
         .strip_prefix("roles/")
         .is_some_and(|x| !x.is_empty() && !x.contains('/'))
-        || (r.starts_with("projects/") || r.starts_with("organizations/"))
-            && r.split('/').count() == 4
-            && r.split('/').nth(2) == Some("roles");
+        || matches!(
+            parts.as_slice(),
+            ["projects" | "organizations", parent, "roles", name]
+                if !parent.is_empty() && !name.is_empty()
+        );
     if ok && !r.chars().any(char::is_whitespace) {
         Ok(())
     } else {
@@ -635,6 +685,7 @@ pub fn service_account_project(email: &str) -> Option<&str> {
         .split_once('@')?
         .1
         .strip_suffix(".iam.gserviceaccount.com")
+        .filter(|p| !p.is_empty() && !p.starts_with('.') && !p.ends_with('.'))
 }
 
 /// A unix-cron expression (five fields), as Cloud Scheduler accepts it.

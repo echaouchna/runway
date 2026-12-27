@@ -973,7 +973,16 @@ impl Resolved {
         for o in only {
             let found: Vec<&Deployment> = match self.deployments.iter().find(|d| d.name() == o) {
                 Some(d) => vec![d],
-                None => self.select_path(Path::new(o))?,
+                None => {
+                    let p = Path::new(o);
+                    let is_path =
+                        o == "." || o == ".." || o.contains('/') || o.contains('\\') || p.exists();
+                    if is_path {
+                        self.select_path(p)?
+                    } else {
+                        Vec::new()
+                    }
+                }
             };
             if found.is_empty() {
                 let names: Vec<&str> = self.deployments.iter().map(|d| d.name()).collect();
@@ -1169,7 +1178,16 @@ pub fn resolve(
     // ---- variables and buckets (interpolation) ----
     let mut ix = interp::Interp::new(&project, &region, &raw.app, stage);
     let mut user_vars = raw.vars.clone();
-    user_vars.extend(st.vars.clone());
+    for (k, v) in &st.vars {
+        match v {
+            Some(val) => {
+                user_vars.insert(k.clone(), val.clone());
+            }
+            None => {
+                user_vars.remove(k);
+            }
+        }
+    }
     for (k, v) in &user_vars {
         let path = if st.vars.contains_key(k) {
             format!("stages.{stage}.vars.{k}")
@@ -1185,16 +1203,29 @@ pub fn resolve(
         // Variables may use the built-ins, not other variables.
         match interp::Interp::new(&project, &region, &raw.app, stage).apply(v) {
             Ok(val) => ix.set(format!("vars.{k}"), val),
-            Err(e) => d.error(path, e),
+            Err(e) => {
+                d.error(path, e);
+                // Keep the variable registered so references to `${vars.k}`
+                // do not cascade into noisy `unknown variable` errors.
+                ix.set(format!("vars.{k}"), v.clone());
+            }
         }
     }
     let buckets = resolve_buckets(&mut d, raw, &ix, &region);
-    for b in buckets.values() {
-        ix.set(format!("buckets.{}", b.key), b.name.clone());
+    for (key, b) in &raw.buckets {
+        let val = buckets
+            .get(key)
+            .map(|x| x.name.clone())
+            .unwrap_or_else(|| b.name.clone());
+        ix.set(format!("buckets.{key}"), val);
     }
     let managed_secrets = resolve_secrets(&mut d, raw, &ix, &region);
-    for s in managed_secrets.values() {
-        ix.set(format!("secrets.{}", s.key), s.name.clone());
+    for (key, s) in &raw.secrets {
+        let val = managed_secrets
+            .get(key)
+            .map(|x| x.name.clone())
+            .unwrap_or_else(|| s.name.clone().unwrap_or_else(|| key.clone()));
+        ix.set(format!("secrets.{key}"), val);
     }
     let interp_opt =
         |d: &mut Diagnostics, v: Option<(String, String)>| -> Option<(String, String)> {
@@ -1344,14 +1375,32 @@ pub fn resolve(
         match_commit,
     };
     let mut resolved_workloads = Vec::new();
+    if inputs.is_empty() {
+        d.error(
+            format!("stages.{stage}"),
+            "this stage has no services or jobs (all inherited workloads were removed with `null`)",
+        );
+    }
     for w in &inputs {
         let service_id = workload_id(&mut d, &raw.app, stage, w);
         if let Some((artifact, service, job)) = resolve_workload(&mut d, &shared, w) {
             resolved_workloads.push((w.key.clone(), service_id, artifact, service, job));
         }
     }
+    if create_build
+        && !resolved_workloads.is_empty()
+        && resolved_workloads
+            .iter()
+            .all(|(_, _, a, _, _)| matches!(a, Artifact::Image { .. }))
+    {
+        d.warn(
+            "provider.create_build_resources",
+            "ignored: this stage deploys existing images only",
+        );
+    }
     // ---- custom domains across services ----
     let mut seen: Vec<(DomainEntry, String)> = Vec::new();
+    let mut seen_preview: Vec<(String, String)> = Vec::new();
     for (key, _, _, svc, job) in &resolved_workloads {
         if job.is_some() {
             continue;
@@ -1360,7 +1409,7 @@ pub fn resolve(
             .as_ref()
             .map_or("service".to_string(), |k| format!("services.{k}"));
         for e in &svc.domains {
-            if let Some((_, other)) = seen.iter().find(|(x, _)| x == e) {
+            if let Some((_, other)) = seen.iter().find(|(x, _)| same_domain_route(x, e)) {
                 d.error(
                     format!("{at}.domains"),
                     format!("`{e}` is also a domain of {other}"),
@@ -1379,11 +1428,20 @@ pub fn resolve(
             }
             seen.push((e.clone(), at.clone()));
         }
-        if svc.preview_domain.is_some() && domains_settings.mode == DomainMode::DomainMapping {
-            d.error(
-                format!("{at}.preview_domain"),
-                "preview URLs on a domain need a load balancer (`domains.mode`)",
-            );
+        if let Some(pd) = &svc.preview_domain {
+            if domains_settings.mode == DomainMode::DomainMapping {
+                d.error(
+                    format!("{at}.preview_domain"),
+                    "preview URLs on a domain need a load balancer (`domains.mode`)",
+                );
+            }
+            if let Some((_, other)) = seen_preview.iter().find(|(x, _)| x == pd) {
+                d.error(
+                    format!("{at}.preview_domain"),
+                    format!("`{pd}` is also the preview_domain of {other}"),
+                );
+            }
+            seen_preview.push((pd.clone(), at.clone()));
         }
     }
     // ---- workflows, then schedules (which may start them) ----
@@ -1456,6 +1514,8 @@ pub fn resolve(
     if !d.errors.is_empty() {
         return Err(d);
     }
+    d.warnings.sort();
+    d.warnings.dedup();
     Ok(Resolved {
         deployments,
         schedules,
@@ -1463,6 +1523,21 @@ pub fn resolve(
         workflows,
         warnings: d.warnings,
     })
+}
+
+/// Two domain entries match the same URL-map route (e.g. `example.com` and
+/// `example.com/`, or `example.com/api` and `example.com/api/*`).
+fn same_domain_route(a: &DomainEntry, b: &DomainEntry) -> bool {
+    if a.host != b.host {
+        return false;
+    }
+    let norm = |p: &Option<String>| -> String {
+        match p.as_deref() {
+            None | Some("/") | Some("/*") => String::new(),
+            Some(s) => s.trim_end_matches("/*").trim_end_matches('/').to_string(),
+        }
+    };
+    norm(&a.path) == norm(&b.path)
 }
 
 /// Where a workload's settings come from (lowest precedence first) and how
@@ -1511,6 +1586,21 @@ fn pick_layers<T: Clone>(
         f(l).as_ref()
             .map(|v| (v.clone(), format!("{prefix}.{field}")))
     })
+}
+
+/// Like [`pick_layers`] for fields where a higher layer can write `null`
+/// (`Some(None)`) to clear an inherited block or list.
+fn pick_nullable<T: Clone>(
+    layers: &[(RawService, String)],
+    f: impl Fn(&RawService) -> &Option<Option<T>>,
+    field: &str,
+) -> Option<(T, String)> {
+    layers.iter().rev().find_map(|(l, prefix)| {
+        f(l).as_ref().map(|opt| {
+            opt.as_ref()
+                .map(|v| (v.clone(), format!("{prefix}.{field}")))
+        })
+    })?
 }
 
 /// A map field merged across layers: a higher layer adds or replaces keys,
@@ -1581,6 +1671,11 @@ fn resolve_workload(
             pick_layers(&w.layers, |l| &l.$f, stringify!($f))
         };
     }
+    macro_rules! sn {
+        ($f:ident) => {
+            pick_nullable(&w.layers, |l| &l.$f, stringify!($f))
+        };
+    }
 
     let artifact = resolve_artifact(
         &mut d,
@@ -1604,20 +1699,17 @@ fn resolve_workload(
             project: project.clone(),
         },
     );
-    if create_build && matches!(artifact, Some(Artifact::Image { .. })) {
-        d.warn(
-            "provider.create_build_resources",
-            "ignored: this stage deploys an existing image",
-        );
-    }
     if let Some(Artifact::Build(b)) = &artifact
         && b.create_resources
-        && validate::service_account_project(&b.build_service_account).is_none()
     {
-        d.error(
-            "provider.build_service_account",
-            "`provider.create_build_resources` can only create user-managed service accounts (NAME@PROJECT.iam.gserviceaccount.com)",
-        );
+        if validate::service_account_project(&b.build_service_account).is_none() {
+            d.error(
+                "provider.build_service_account",
+                "`provider.create_build_resources` can only create user-managed service accounts (NAME@PROJECT.iam.gserviceaccount.com)",
+            );
+        } else if let Err(e) = validate::service_account_id(&b.build_service_account) {
+            d.error("provider.build_service_account", e);
+        }
     }
     if let Some(Artifact::Build(b)) = &artifact
         && b.create_resources
@@ -1692,7 +1784,7 @@ fn resolve_workload(
     }
     let public = s!(public).map(|(v, _)| v).unwrap_or(false);
     let health_check =
-        s!(health_check).map(|(raw_hc, path)| resolve_health_check(&mut d, raw_hc, &path));
+        sn!(health_check).map(|(raw_hc, path)| resolve_health_check(&mut d, raw_hc, &path));
     let ingress = match s!(ingress) {
         None => "all".to_string(),
         Some((v, path)) => {
@@ -1713,25 +1805,26 @@ fn resolve_workload(
         }
     };
 
-    let service_account = match s!(service_account) {
+    let (service_account, sa_path) = match s!(service_account) {
         None => {
+            let p = format!("{sp}.service_account");
             d.error(
-                format!("{sp}.service_account"),
+                p.clone(),
                 "a runtime service account is required (runway does not deploy with the broad default compute service account)",
             );
-            String::new()
+            (String::new(), p)
         }
         Some((v, path)) => {
             let v = ixs(&mut d, &v, &path);
             if let Err(e) = validate::service_account_email(&v) {
-                d.error(path, e);
+                d.error(path.clone(), e);
             }
-            v
+            (v, path)
         }
     };
 
     // ---- bootstrap ----
-    let bootstrap = s!(bootstrap).map(|(b, path)| {
+    let bootstrap = sn!(bootstrap).map(|(b, path)| {
         let image = b.image;
         if let Some(img) = &image
             && let Err(e) = ImageRef::parse(img)
@@ -1749,19 +1842,22 @@ fn resolve_workload(
     });
 
     // ---- OpenTelemetry Collector sidecar ----
-    let otel_collector = match s!(otel_collector) {
+    let otel_collector = match sn!(otel_collector) {
         Some((o, path)) if o.enabled.unwrap_or(true) => {
-            let image = match (&o.image, &o.version) {
-                (Some(img), _) => img.clone(),
-                (None, v) => format!(
-                    "{OTEL_COLLECTOR_IMAGE}:{}",
-                    v.as_deref()
-                        .filter(|v| *v != "latest")
-                        .unwrap_or(OTEL_COLLECTOR_VERSION)
+            let (image, image_err_path) = match (&o.image, &o.version) {
+                (Some(img), _) => (img.clone(), format!("{path}.image")),
+                (None, v) => (
+                    format!(
+                        "{OTEL_COLLECTOR_IMAGE}:{}",
+                        v.as_deref()
+                            .filter(|v| *v != "latest")
+                            .unwrap_or(OTEL_COLLECTOR_VERSION)
+                    ),
+                    format!("{path}.version"),
                 ),
             };
             if let Err(e) = ImageRef::parse(&image) {
-                d.error(format!("{path}.image"), e);
+                d.error(image_err_path, e);
             }
             let (ocpu_m, ocpu) = match &o.cpu {
                 None => (1000, "1".to_string()),
@@ -1834,6 +1930,7 @@ fn resolve_workload(
     let secrets = merge_layers(&mut d, &w.layers, |l| &l.secrets, "secrets");
     let mut secrets_out = BTreeMap::new();
     let mut secret_dirs = std::collections::BTreeSet::new();
+    let mut secret_vols = std::collections::BTreeMap::<String, String>::new();
     for (k, (v, path)) in secrets {
         if k.is_empty()
             || !k
@@ -1845,7 +1942,11 @@ fn resolve_workload(
                 "secret keys may contain only letters, digits, `_` and `-`",
             );
         }
-        if env_out.contains_key(&k) {
+        let file = v
+            .path
+            .as_ref()
+            .map(|p| ixs(&mut d, p, &format!("{path}.path")));
+        if file.is_none() && env_out.contains_key(&k) {
             d.error(
                 path.clone(),
                 format!("`{k}` is defined both in env and secrets"),
@@ -1855,11 +1956,16 @@ fn resolve_workload(
         if let Err(e) = validate::secret_name(&secret_name) {
             d.error(format!("{path}.secret"), e);
         }
-        let file = v
-            .path
-            .as_ref()
-            .map(|p| ixs(&mut d, p, &format!("{path}.path")));
         if let Some(f) = &file {
+            let vol = crate::gcp::run::secret_volume_name(&k);
+            if let Some(prev) = secret_vols.insert(vol.clone(), k.clone()) {
+                d.error(
+                    path.clone(),
+                    format!(
+                        "secret file `{k}` collides with `{prev}` on Cloud Run volume name `{vol}`"
+                    ),
+                );
+            }
             match validate::mount_path(f) {
                 Err(e) => d.error(format!("{path}.path"), e),
                 Ok(()) => {
@@ -1925,6 +2031,13 @@ fn resolve_workload(
     for (name, (v, path)) in merge_layers(&mut d, &w.layers, |l| &l.volumes, "volumes") {
         if let Err(e) = validate::volume_name(&name) {
             d.error(path.clone(), e);
+        } else if let Some(sk) = secret_vols.get(&name) {
+            d.error(
+                path.clone(),
+                format!(
+                    "volume name `{name}` collides with the volume created for file secret `{sk}`"
+                ),
+            );
         }
         let vbucket = ixs(&mut d, &v.bucket, &format!("{path}.bucket"));
         if let Err(e) = validate::bucket_name(&vbucket) {
@@ -2011,7 +2124,7 @@ fn resolve_workload(
         }
     };
     let startup_cpu_boost = s!(startup_cpu_boost).map(|(v, _)| v).unwrap_or(false);
-    let cloud_sql_v = s!(cloud_sql);
+    let cloud_sql_v = sn!(cloud_sql);
     let sandbox_v = s!(sandbox).filter(|(on, _)| *on);
     let execution_environment = match s!(execution_environment) {
         // Sandboxes run on gen2: set it, so the plan says so.
@@ -2075,7 +2188,7 @@ fn resolve_workload(
             Some(v)
         }
     };
-    let vpc = s!(vpc).map(|(raw, path)| {
+    let vpc = sn!(vpc).map(|(raw, path)| {
         let network = ixs(&mut d, &raw.network, &format!("{path}.network"));
         if let Err(e) = validate::vpc_network(&network) {
             d.error(format!("{path}.network"), e);
@@ -2115,8 +2228,14 @@ fn resolve_workload(
     let mut cloud_sql: Vec<String> = Vec::new();
     let mut cloud_sql_projects: Vec<String> = Vec::new();
     if let Some((list, path)) = cloud_sql_v {
-        for raw_name in list {
-            let n = ixs(&mut d, &raw_name, &path);
+        for (i, raw_name) in list.into_iter().enumerate() {
+            let n = match ix.apply(&raw_name) {
+                Ok(x) => x,
+                Err(e) => {
+                    d.error(format!("{path}[{i}]"), e);
+                    continue;
+                }
+            };
             // An instance name alone: this project and region (like gcloud).
             let n = if n.contains(':') {
                 n
@@ -2162,9 +2281,15 @@ fn resolve_workload(
         }
     }
     let mut custom_audiences: Vec<String> = Vec::new();
-    if let Some((list, path)) = s!(custom_audiences) {
-        for a in list {
-            let a = ixs(&mut d, &a, &path);
+    if let Some((list, path)) = sn!(custom_audiences) {
+        for (i, a) in list.into_iter().enumerate() {
+            let a = match ix.apply(&a) {
+                Ok(x) => x,
+                Err(e) => {
+                    d.error(format!("{path}[{i}]"), e);
+                    continue;
+                }
+            };
             if a.is_empty() || a.chars().any(char::is_whitespace) {
                 d.error(
                     path.clone(),
@@ -2186,9 +2311,15 @@ fn resolve_workload(
 
     // ---- custom domains ----
     let mut domains: Vec<DomainEntry> = Vec::new();
-    if let Some((list, path)) = s!(domains) {
-        for raw_entry in list {
-            let entry = ixs(&mut d, &raw_entry, &path);
+    if let Some((list, path)) = sn!(domains) {
+        for (i, raw_entry) in list.into_iter().enumerate() {
+            let entry = match ix.apply(&raw_entry) {
+                Ok(x) => x,
+                Err(e) => {
+                    d.error(format!("{path}[{i}]"), e);
+                    continue;
+                }
+            };
             // Host names are case-insensitive; URL paths are not.
             let (host, url) = match entry.split_once('/') {
                 Some((h, p)) => (h.to_ascii_lowercase(), Some(format!("/{p}"))),
@@ -2207,14 +2338,14 @@ fn resolve_workload(
                 d.error(path.clone(), "jobs have no URL");
             } else if let Err(err) = check {
                 d.error(path.clone(), err);
-            } else if domains.contains(&e) {
+            } else if domains.iter().any(|x| same_domain_route(x, &e)) {
                 d.warn(path.clone(), format!("`{e}` is listed twice"));
             } else {
                 domains.push(e);
             }
         }
     }
-    let preview_domain = s!(preview_domain).map(|(v, path)| {
+    let preview_domain = sn!(preview_domain).map(|(v, path)| {
         let v = ixs(&mut d, &v, &path).to_ascii_lowercase();
         match v.strip_prefix("*.") {
             Some(rest) if validate::host_name(rest).is_ok() => {}
@@ -2229,6 +2360,7 @@ fn resolve_workload(
     // ---- sidecars ----
     let app_port = port;
     let mut sidecars_out = BTreeMap::new();
+    let mut sidecar_ports = std::collections::BTreeMap::<u16, String>::new();
     for (name, (sc, path)) in merge_layers(&mut d, &w.layers, |l| &l.sidecars, "sidecars") {
         if let Err(e) = validate::container_name(&name) {
             d.error(path.clone(), e);
@@ -2322,6 +2454,13 @@ fn resolve_workload(
                     format!("{p}.port"),
                     format!("{port} is the application's port; containers share the network"),
                 );
+            } else if let Some(other) = sidecar_ports.insert(port, name.clone()) {
+                d.error(
+                    format!("{p}.port"),
+                    format!(
+                        "{port} is also used by sidecar `{other}`; containers share the network"
+                    ),
+                );
             }
             if let Some(hp) = &h.path
                 && !hp.starts_with('/')
@@ -2334,13 +2473,16 @@ fn resolve_workload(
             })
         });
         let mut mounts = BTreeMap::new();
+        let mut sc_mount_paths = std::collections::BTreeSet::new();
         for (vol, mp) in sc.volumes.iter().flatten() {
             let p = format!("{path}.volumes.{vol}");
             if !volumes_out.contains_key(vol) {
-                d.error(p.clone(), format!("no volume `{vol}` in service.volumes"));
+                d.error(p.clone(), format!("no volume `{vol}` in `{sp}.volumes`"));
             }
             if let Err(e) = validate::mount_path(mp) {
                 d.error(p, e);
+            } else if !sc_mount_paths.insert(mp.clone()) {
+                d.error(p, format!("`{mp}` is mounted twice in sidecar `{name}`"));
             }
             mounts.insert(vol.clone(), mp.clone());
         }
@@ -2371,7 +2513,7 @@ fn resolve_workload(
     }
 
     // ---- IAP ----
-    let iap = match s!(iap) {
+    let iap = match sn!(iap) {
         None => IapConfig::default(),
         Some((raw_iap, path)) => {
             let mut members = Vec::new();
@@ -2408,7 +2550,7 @@ fn resolve_workload(
 
     // ---- invokers ----
     let mut invokers: Vec<String> = Vec::new();
-    if let Some((raw, path)) = s!(invokers) {
+    if let Some((raw, path)) = sn!(invokers) {
         for (i, m) in raw.iter().enumerate() {
             let mpath = format!("{path}[{i}]");
             let m = ixs(&mut d, m, &mpath);
@@ -2434,27 +2576,19 @@ fn resolve_workload(
     }
 
     // ---- identity ----
-    let identity = match s!(identity) {
+    let identity = match sn!(identity) {
         None => IdentityConfig::default(),
         Some((raw_id, path)) => {
             let create = raw_id.create.unwrap_or(false);
-            if create
-                && validate::service_account_project(&service_account).is_none()
-                && !service_account.is_empty()
-            {
-                d.error(
-                    format!("{path}.create"),
-                    "only user-managed service accounts (NAME@PROJECT.iam.gserviceaccount.com) can be created",
-                );
-            }
-            if create
-                && let Some(local) = service_account.split('@').next()
-                && !(6..=30).contains(&local.len())
-            {
-                d.error(
-                    format!("{sp}.service_account"),
-                    "service account names must be 6-30 characters to be created",
-                );
+            if create && !service_account.is_empty() {
+                if validate::service_account_project(&service_account).is_none() {
+                    d.error(
+                        format!("{path}.create"),
+                        "only user-managed service accounts (NAME@PROJECT.iam.gserviceaccount.com) can be created",
+                    );
+                } else if let Err(e) = validate::service_account_id(&service_account) {
+                    d.error(sa_path.clone(), e);
+                }
             }
             let roles = resolve_roles(
                 &mut d,
@@ -2499,8 +2633,22 @@ fn resolve_workload(
         }
     }
 
-    let command = s!(command).map(|(v, _)| v).unwrap_or_default();
-    let args = s!(args).map(|(v, _)| v).unwrap_or_default();
+    let command = s!(command)
+        .map(|(v, path)| {
+            v.into_iter()
+                .enumerate()
+                .map(|(i, a)| ixs(&mut d, &a, &format!("{path}[{i}]")))
+                .collect()
+        })
+        .unwrap_or_default();
+    let args = s!(args)
+        .map(|(v, path)| {
+            v.into_iter()
+                .enumerate()
+                .map(|(i, a)| ixs(&mut d, &a, &format!("{path}[{i}]")))
+                .collect()
+        })
+        .unwrap_or_default();
     let job = w
         .job
         .as_ref()
@@ -2573,6 +2721,10 @@ fn resolve_roles(
                     Err(e) => d.error(format!("{rp}.{field}"), e),
                 }
             }
+        }
+        match ix.apply(&rb.role) {
+            Ok(x) => rb.role = x,
+            Err(e) => d.error(format!("{rp}.role"), e),
         }
         if let Err(e) = validate::role_name(&rb.role) {
             d.error(format!("{rp}.role"), e);
@@ -2976,7 +3128,19 @@ fn resolve_retry(d: &mut Diagnostics, raw: Option<&schema::RawRetry>) -> crate::
         cfg.max_delay = x;
     }
     if cfg.max_delay < cfg.delay {
-        d.error("retry.max_delay", "must not be shorter than retry.delay");
+        let max_note = if r.max_delay.is_none() {
+            " (default)"
+        } else {
+            ""
+        };
+        d.error(
+            "retry.max_delay",
+            format!(
+                "retry.max_delay ({}{max_note}) must not be shorter than retry.delay ({})",
+                crate::duration::format_duration(cfg.max_delay),
+                crate::duration::format_duration(cfg.delay),
+            ),
+        );
     }
     cfg
 }
@@ -3100,15 +3264,17 @@ fn resolve_artifact(
         };
     }
 
-    // Build mode: source/dockerfile merge across the remaining layers.
+    // Build mode: source/dockerfile/builder merge across the remaining layers;
+    // a higher layer setting `dockerfile` overrides a lower layer's `builder`
+    // and vice versa (same-layer conflicts are checked below).
     let lower = &layers[top..];
     let source = lower.iter().find_map(|l| {
         l.source
             .map(|s| (s.clone(), format!("{}.source", l.prefix)))
     });
-    let dockerfile = lower.iter().find_map(|l| {
+    let dockerfile = lower.iter().enumerate().find_map(|(idx, l)| {
         l.dockerfile
-            .map(|s| (s.clone(), format!("{}.dockerfile", l.prefix)))
+            .map(|s| (idx, s.clone(), format!("{}.dockerfile", l.prefix)))
     });
     let Some((source, source_path)) = source else {
         d.error(
@@ -3117,9 +3283,9 @@ fn resolve_artifact(
         );
         return None;
     };
-    let builder = lower.iter().find_map(|l| {
+    let builder = lower.iter().enumerate().find_map(|(idx, l)| {
         l.builder
-            .map(|s| (s.clone(), format!("{}.builder", l.prefix)))
+            .map(|s| (idx, s.clone(), format!("{}.builder", l.prefix)))
     });
 
     let context_dir = normalize_path(&cfg.dir.join(&source));
@@ -3134,23 +3300,31 @@ fn resolve_artifact(
         );
         ok = false;
     }
-    // Strategy: an explicit `dockerfile` or `builder` wins; otherwise a
-    // `Dockerfile` in the context is used, and buildpacks when there is none.
+    // Strategy: an explicit `dockerfile` or `builder` in the highest layer wins;
+    // otherwise a `Dockerfile` in the context is used, and buildpacks when there is none.
     let strategy = match (dockerfile, builder) {
-        (Some((_, dpath)), Some(_)) => {
+        (Some((di, _, dpath)), Some((bi, _, _))) if di == bi => {
             d.error(dpath, "`dockerfile` and `builder` are mutually exclusive");
             return None;
         }
-        (None, Some((b, bpath))) => {
+        (Some((di, _, _)), Some((bi, b, bpath))) if bi < di => {
             if let Err(e) = ImageRef::parse(&b) {
                 d.error(bpath, e);
                 ok = false;
             }
             BuildStrategy::Buildpacks { builder: b }
         }
-        (explicit, None) => {
+        (None, Some((_, b, bpath))) => {
+            if let Err(e) = ImageRef::parse(&b) {
+                d.error(bpath, e);
+                ok = false;
+            }
+            BuildStrategy::Buildpacks { builder: b }
+        }
+        (explicit, _) => {
             let auto = explicit.is_none();
             let (dockerfile, dockerfile_path) = explicit
+                .map(|(_, s, p)| (s, p))
                 .unwrap_or_else(|| (DEFAULT_DOCKERFILE.to_string(), format!("{sp}.dockerfile")));
             let df = Path::new(&dockerfile);
             if df.is_absolute() || df.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -3192,7 +3366,8 @@ fn resolve_artifact(
         }
     };
 
-    let rebuild_always = match lower.iter().find_map(|l| {
+    // `rebuild` can be set in a stage/service override without repeating `source`.
+    let rebuild_always = match layers.iter().find_map(|l| {
         l.rebuild
             .map(|r| (r.clone(), format!("{}.rebuild", l.prefix)))
     }) {
@@ -3297,12 +3472,24 @@ fn config_relative_to(config: &Path, context: &Path) -> Option<String> {
     )
 }
 
-/// Removes `.` components (`./.` -> `.`, `a/./b` -> `a/b`).
+/// Removes `.` and collapses `a/..` components lexically (`./.` -> `.`,
+/// `infra/../services/api` -> `services/api`).
 fn normalize_path(p: &Path) -> PathBuf {
-    let out: PathBuf = p
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(c),
+            },
+            other => stack.push(other),
+        }
+    }
+    let out: PathBuf = stack.into_iter().collect();
     if out.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
@@ -3371,8 +3558,13 @@ fn resolve_domains(
                 "only with `mode: existing-load-balancer`",
             );
         }
-        if let Err(e) = validate::name_component("URL map name", &lb.url_map, 63) {
+        if let Err(e) = validate::rfc1035_name("URL map name", &lb.url_map) {
             d.error(format!("{path}.load_balancer.url_map"), e);
+        }
+        if let Some(cm) = &lb.certificate_map
+            && let Err(e) = validate::rfc1035_name("certificate map name", cm)
+        {
+            d.error(format!("{path}.load_balancer.certificate_map"), e);
         }
         if let Some(a) = &lb.address
             && a.parse::<std::net::Ipv4Addr>().is_err()
@@ -3640,18 +3832,20 @@ fn workload_inputs(
         || !st.jobs.is_empty();
     let mut out = Vec::new();
     // Without services or jobs, a file is about the main service (as before
-    // they existed), so errors still point at `service`.
-    if raw.service.is_some() || st.service.is_some() || !named {
+    // they existed), so errors still point at `service`. A stage can remove
+    // the inherited main `service` with `service: null`.
+    let stage_removed_service = matches!(st.service, Some(None));
+    if !stage_removed_service
+        && (raw.service.is_some() || matches!(st.service, Some(Some(_))) || !named)
+    {
         let mut layers: Vec<(RawService, String)> = defaults
             .iter()
             .map(|(l, p)| ((*l).clone(), p.clone()))
             .collect();
         layers.extend(raw.service.clone().map(|l| (l, "service".to_string())));
-        layers.extend(
-            st.service
-                .clone()
-                .map(|l| (l, format!("stages.{stage}.service"))),
-        );
+        if let Some(Some(l)) = &st.service {
+            layers.push((l.clone(), format!("stages.{stage}.service")));
+        }
         out.push(WorkloadInput {
             key: None,
             path: "service".into(),
@@ -3728,7 +3922,7 @@ fn workload_inputs(
             image_override: false,
         });
     }
-    if overrides.image.is_some() {
+    if overrides.image.is_some() && !out.is_empty() {
         let name = |w: &WorkloadInput| w.key.clone().unwrap_or_else(|| raw.app.clone());
         match (&overrides.target, out.len()) {
             (_, 1) => out[0].image_override = true,
@@ -4009,7 +4203,7 @@ fn resolve_schedules(
         }
         None => region.to_string(),
     };
-    let scheduler = (!out.is_empty() || !raw.schedules.is_empty()).then(|| {
+    let scheduler = (!out.is_empty()).then(|| {
         let given = pick_s(|s| s.service_account.clone(), "service_account");
         let service_account = match &given {
             Some((v, p)) => {
@@ -4030,6 +4224,22 @@ fn resolve_schedules(
             .and_then(|s| s.create)
             .or(raw.scheduler.as_ref().and_then(|s| s.create))
             .unwrap_or(given.is_none());
+        if create {
+            if validate::service_account_project(&service_account).is_none() {
+                d.error(
+                    "scheduler.create",
+                    "only user-managed service accounts (NAME@PROJECT.iam.gserviceaccount.com) can be created",
+                );
+            } else if let Err(e) = validate::service_account_id(&service_account) {
+                d.error(
+                    given
+                        .as_ref()
+                        .map(|(_, p)| p.clone())
+                        .unwrap_or_else(|| "scheduler.service_account".into()),
+                    e,
+                );
+            }
+        }
         SchedulerConfig {
             service_account,
             create,

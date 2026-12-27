@@ -141,6 +141,18 @@ impl FileInfo {
                             id: d.service_id.clone(),
                             json: serde_json::to_value(d).unwrap_or(Value::Null),
                         })
+                        .chain(r.workflows.iter().map(|w| Workload {
+                            kind: "workflow",
+                            name: w.key.clone(),
+                            id: w.id.clone(),
+                            json: Value::Null,
+                        }))
+                        .chain(r.schedules.iter().map(|s| Workload {
+                            kind: "schedule",
+                            name: s.key.clone(),
+                            id: s.id.clone(),
+                            json: Value::Null,
+                        }))
                         .collect();
                 }
                 Err(d) => {

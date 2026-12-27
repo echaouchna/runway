@@ -879,7 +879,14 @@ pub fn explain_job(d: &Deployment, r: &crate::config::Resolved) -> Vec<Section> 
         items,
     }];
     out.extend(explain(d).into_iter().filter(|sec| {
-        ["Identity", "Secrets", "Storage", "Networking", "Sandboxes"].contains(&sec.title.as_str())
+        [
+            "Identity and permissions",
+            "Configuration (environment variables)",
+            "Storage",
+            "Networking",
+            "Sandboxes",
+        ]
+        .contains(&sec.title.as_str())
     }));
     out
 }
@@ -1192,6 +1199,46 @@ stages: { prod: {} }
         assert!(text.contains("is not open to allUsers"));
         assert!(
             text.contains("`GCPTREE_CACHE_BUCKET` = `gs://my-gcp-project-gcptree-cache/gcptree`")
+        );
+    }
+
+    #[test]
+    fn explain_job_uses_expected_section_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("runway.yaml");
+        std::fs::write(
+            &p,
+            r#"
+version: 1
+app: gcptree
+provider:
+  project: my-gcp-project
+  region: europe-west1
+  artifact_repository: apps
+  source_bucket: my-sources
+  build_service_account: runway-build@my-gcp-project.iam.gserviceaccount.com
+jobs:
+  migrate:
+    image: europe-west1-docker.pkg.dev/my-gcp-project/apps/migrate:1
+    service_account: gcptree-run@my-gcp-project.iam.gserviceaccount.com
+    env: { MODE: fast }
+stages: { prod: {} }
+"#,
+        )
+        .unwrap();
+        let (_, r) = crate::config::load_and_resolve(&p, "prod", &Default::default()).unwrap();
+        let sections = explain_job(r.first(), &r);
+        assert!(
+            sections
+                .iter()
+                .any(|s| s.title == "Identity and permissions"),
+            "{sections:#?}"
+        );
+        assert!(
+            sections
+                .iter()
+                .any(|s| s.title == "Configuration (environment variables)"),
+            "{sections:#?}"
         );
     }
 }

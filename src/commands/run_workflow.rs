@@ -91,11 +91,17 @@ pub async fn run(ctx: &Context, args: RunWorkflowArgs) -> Result<()> {
     .await?;
     print(ctx, &r);
     match r.state {
-        "failed" | "cancelled" => Err(Error::new(
-            ErrorKind::Deploy,
-            format!("execution {} of {} {}", r.execution, w.id, r.state),
-        )
-        .hint(format!("details: {}", r.console))),
+        "failed" | "cancelled" => {
+            let mut err = Error::new(
+                ErrorKind::Deploy,
+                format!("execution {} of {} {}", r.execution, w.id, r.state),
+            )
+            .hint(format!("details: {}", r.console));
+            if ctx.output == OutputFormat::Json {
+                err = err.reported();
+            }
+            Err(err)
+        }
         _ => Ok(()),
     }
 }
@@ -171,7 +177,13 @@ pub fn result(workflow: &str, e: &Execution) -> RunResult {
         execution: crate::gcp::workflows::short(&e.name).to_string(),
         state,
         result: (state == "succeeded" && !e.result.is_empty()).then(|| e.result.clone()),
-        error: e.error.as_ref().map(|x| x.payload.clone()),
+        error: e.error.as_ref().map(|x| {
+            if !x.payload.is_empty() {
+                x.payload.clone()
+            } else {
+                x.context.clone()
+            }
+        }),
         console: console(&e.name),
     }
 }

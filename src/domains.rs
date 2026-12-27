@@ -523,12 +523,19 @@ macro_rules! get_opt {
     };
 }
 
+const LB_HINT: &str =
+    "the deployer needs Compute Load Balancer permissions (roles/compute.loadBalancerAdmin)";
+const CERT_HINT: &str =
+    "the deployer needs Certificate Manager permissions (roles/certificatemanager.owner)";
+const DNS_HINT: &str = "the deployer needs Cloud DNS permissions (roles/dns.admin)";
+const LRO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Waits for a compute operation and turns its error into one.
 async fn done(
     res: std::result::Result<google_cloud_compute_v1::model::Operation, GaxError>,
     what: &str,
 ) -> Result<()> {
-    let op = res.map_err(|e| api_error(e, what))?;
+    let op = res.map_err(|e| api_error(e, what).hint(LB_HINT))?;
     match op.error.as_ref().map(|e| &e.errors) {
         Some(errors) if !errors.is_empty() => Err(Error::new(
             ErrorKind::Deploy,
@@ -543,6 +550,16 @@ async fn done(
         )),
         _ => Ok(()),
     }
+}
+
+/// Runs a Certificate Manager LRO with timeout, Ctrl-C cancellation and hint.
+async fn cert_lro<T>(
+    fut: impl std::future::Future<Output = std::result::Result<T, GaxError>>,
+    what: &str,
+) -> Result<T> {
+    crate::poll::with_timeout_ctrl_c(LRO_TIMEOUT, fut, what)
+        .await?
+        .map_err(|e| api_error(e, what).hint(CERT_HINT))
 }
 
 impl<'a> Engine<'a> {
@@ -726,16 +743,55 @@ impl<'a> Engine<'a> {
             if m.0.ends_with(".cloud.run") || want.mode != DomainMode::DomainMapping {
                 continue;
             }
-            if let Some(live) = self.mappings.get(&m.0, self.app, self.stage).await? {
-                for rec in live.records {
-                    records.push((m.0.clone(), rec.kind, rec.data));
+            let mut live = self.mappings.get(&m.0, self.app, self.stage).await?;
+            // Cloud Run populates `status.resourceRecords` asynchronously right
+            // after creation; wait briefly on apply before falling back to a note.
+            if self.apply
+                && live
+                    .as_ref()
+                    .is_some_and(|l| l.records.is_empty() && !l.ready)
+            {
+                for _ in 0..4 {
+                    crate::poll::sleep_or_cancel(
+                        std::time::Duration::from_secs(2),
+                        &format!("waiting for DNS records of domain mapping {}", m.0),
+                    )
+                    .await?;
+                    live = self.mappings.get(&m.0, self.app, self.stage).await?;
+                    if live
+                        .as_ref()
+                        .is_some_and(|l| !l.records.is_empty() || l.ready)
+                    {
+                        break;
+                    }
                 }
-            } else {
-                records.push((
-                    m.0.clone(),
-                    "CNAME".into(),
-                    "(given by Cloud Run once the mapping exists)".into(),
-                ));
+            }
+            match live {
+                Some(l) if !l.records.is_empty() => {
+                    for rec in l.records {
+                        records.push((m.0.clone(), rec.kind, rec.data));
+                    }
+                }
+                Some(_) if !self.apply => {
+                    records.push((
+                        m.0.clone(),
+                        "CNAME".into(),
+                        "(given by Cloud Run once the mapping is ready)".into(),
+                    ));
+                }
+                Some(_) => {
+                    r.notes.push(format!(
+                        "domain mapping {}: Cloud Run has not reported its DNS records yet; re-run `runway deploy` or check `gcloud beta run domain-mappings describe --domain {} --region {}` in a minute",
+                        m.0, m.0, self.region
+                    ));
+                }
+                None => {
+                    records.push((
+                        m.0.clone(),
+                        "CNAME".into(),
+                        "(given by Cloud Run once the mapping exists)".into(),
+                    ));
+                }
             }
         }
         self.dns(want, records, &mut r).await?;
@@ -791,8 +847,16 @@ impl<'a> Engine<'a> {
         if removals {
             let live = match self.mappings.list(self.app, self.stage).await {
                 Ok(l) => l,
-                // Without the Cloud Run v1 API there is nothing to remove.
-                Err(e) if e.kind == ErrorKind::Prerequisite => Vec::new(),
+                // Without the Cloud Run v1 API enabled there is nothing to remove;
+                // real permission/auth errors must surface so teardown does not leak mappings.
+                Err(e)
+                    if e.kind == ErrorKind::Prerequisite
+                        && (e.message.contains("SERVICE_DISABLED")
+                            || e.message.contains("has not been used")
+                            || e.message.contains("is disabled")) =>
+                {
+                    Vec::new()
+                }
                 Err(e) => return Err(e),
             };
             for m in live.into_iter().filter(|m| m.owned) {
@@ -1097,106 +1161,151 @@ impl<'a> Engine<'a> {
             n.certificate_map
         );
         let url_map_url = format!("projects/{p}/global/urlMaps/{}", n.url_map);
-        if get_opt!(
+        match get_opt!(
             self.c
                 .https_proxies
                 .get()
                 .set_project(p)
                 .set_target_https_proxy(&n.https_proxy),
             "reading the HTTPS proxy"
-        )
-        .is_none()
-        {
-            r.change(format!("+ HTTPS proxy {}", n.https_proxy));
-            if self.apply {
-                // The certificate map must exist first.
-                self.ensure_certificate_map(&n.certificate_map, r, false)
-                    .await?;
-                let body = TargetHttpsProxy::new()
-                    .set_name(&n.https_proxy)
-                    .set_description(&self.marker)
-                    .set_url_map(&url_map_url)
-                    .set_certificate_map(&cert_map);
-                done(
-                    self.c
-                        .https_proxies
-                        .insert()
-                        .set_project(p)
-                        .set_body(body)
-                        .poller()
-                        .until_done()
-                        .await,
-                    "creating the HTTPS proxy",
+        ) {
+            Some(proxy) if !marked(proxy.description.as_deref(), &self.marker) => {
+                return Err(Error::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "HTTPS proxy {} exists and was not created by runway for this app and stage",
+                        n.https_proxy
+                    ),
                 )
-                .await?;
+                .permanent());
+            }
+            Some(_) => {}
+            None => {
+                r.change(format!("+ HTTPS proxy {}", n.https_proxy));
+                if self.apply {
+                    // The certificate map must exist first.
+                    self.ensure_certificate_map(&n.certificate_map, r, true)
+                        .await?;
+                    let body = TargetHttpsProxy::new()
+                        .set_name(&n.https_proxy)
+                        .set_description(&self.marker)
+                        .set_url_map(&url_map_url)
+                        .set_certificate_map(&cert_map);
+                    done(
+                        crate::poll::with_timeout_ctrl_c(
+                            LRO_TIMEOUT,
+                            self.c
+                                .https_proxies
+                                .insert()
+                                .set_project(p)
+                                .set_body(body)
+                                .poller()
+                                .until_done(),
+                            "creating the HTTPS proxy",
+                        )
+                        .await?,
+                        "creating the HTTPS proxy",
+                    )
+                    .await?;
+                }
             }
         }
         // HTTP: a redirect to HTTPS.
-        if get_opt!(
+        match get_opt!(
             self.c
                 .url_maps
                 .get()
                 .set_project(p)
                 .set_url_map(&n.redirect_map),
             "reading the redirect URL map"
-        )
-        .is_none()
-        {
-            r.change(format!("+ HTTP to HTTPS redirect {}", n.redirect_map));
-            if self.apply {
-                let body = UrlMap::new()
-                    .set_name(&n.redirect_map)
-                    .set_description(&self.marker)
-                    .set_default_url_redirect(
-                        HttpRedirectAction::new()
-                            .set_https_redirect(true)
-                            .set_strip_query(false)
-                            .set_redirect_response_code(
-                                http_redirect_action::RedirectResponseCode::MovedPermanentlyDefault,
-                            ),
-                    );
-                done(
-                    self.c
-                        .url_maps
-                        .insert()
-                        .set_project(p)
-                        .set_body(body)
-                        .poller()
-                        .until_done()
-                        .await,
-                    "creating the redirect URL map",
+        ) {
+            Some(m) if !marked(m.description.as_deref(), &self.marker) => {
+                return Err(Error::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "redirect URL map {} exists and was not created by runway for this app and stage",
+                        n.redirect_map
+                    ),
                 )
-                .await?;
+                .permanent());
+            }
+            Some(_) => {}
+            None => {
+                r.change(format!("+ HTTP to HTTPS redirect {}", n.redirect_map));
+                if self.apply {
+                    let body = UrlMap::new()
+                        .set_name(&n.redirect_map)
+                        .set_description(&self.marker)
+                        .set_default_url_redirect(
+                            HttpRedirectAction::new()
+                                .set_https_redirect(true)
+                                .set_strip_query(false)
+                                .set_redirect_response_code(
+                                    http_redirect_action::RedirectResponseCode::MovedPermanentlyDefault,
+                                ),
+                        );
+                    done(
+                        crate::poll::with_timeout_ctrl_c(
+                            LRO_TIMEOUT,
+                            self.c
+                                .url_maps
+                                .insert()
+                                .set_project(p)
+                                .set_body(body)
+                                .poller()
+                                .until_done(),
+                            "creating the redirect URL map",
+                        )
+                        .await?,
+                        "creating the redirect URL map",
+                    )
+                    .await?;
+                }
             }
         }
-        if get_opt!(
+        match get_opt!(
             self.c
                 .http_proxies
                 .get()
                 .set_project(p)
                 .set_target_http_proxy(&n.http_proxy),
             "reading the HTTP proxy"
-        )
-        .is_none()
-        {
-            r.change(format!("+ HTTP proxy {}", n.http_proxy));
-            if self.apply {
-                let body = TargetHttpProxy::new()
-                    .set_name(&n.http_proxy)
-                    .set_description(&self.marker)
-                    .set_url_map(format!("projects/{p}/global/urlMaps/{}", n.redirect_map));
-                done(
-                    self.c
-                        .http_proxies
-                        .insert()
-                        .set_project(p)
-                        .set_body(body)
-                        .poller()
-                        .until_done()
-                        .await,
-                    "creating the HTTP proxy",
+        ) {
+            Some(proxy) if !marked(proxy.description.as_deref(), &self.marker) => {
+                return Err(Error::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "HTTP proxy {} exists and was not created by runway for this app and stage",
+                        n.http_proxy
+                    ),
                 )
-                .await?;
+                .permanent());
+            }
+            Some(_) => {}
+            None => {
+                r.change(format!("+ HTTP proxy {}", n.http_proxy));
+                if self.apply {
+                    let body = TargetHttpProxy::new()
+                        .set_name(&n.http_proxy)
+                        .set_description(&self.marker)
+                        .set_url_map(format!("projects/{p}/global/urlMaps/{}", n.redirect_map));
+                    done(
+                        crate::poll::with_timeout_ctrl_c(
+                            LRO_TIMEOUT,
+                            self.c
+                                .http_proxies
+                                .insert()
+                                .set_project(p)
+                                .set_body(body)
+                                .poller()
+                                .until_done(),
+                            "creating the HTTP proxy",
+                        )
+                        .await?,
+                        "creating the HTTP proxy",
+                    )
+                    .await?;
+                }
             }
         }
         for (rule, port, target) in [
@@ -1211,37 +1320,51 @@ impl<'a> Engine<'a> {
                 format!("projects/{p}/global/targetHttpProxies/{}", n.http_proxy),
             ),
         ] {
-            if get_opt!(
+            match get_opt!(
                 self.c.rules.get().set_project(p).set_forwarding_rule(rule),
                 format!("reading forwarding rule {rule}")
-            )
-            .is_none()
-            {
-                r.change(format!("+ forwarding rule {rule} (port {port})"));
-                if self.apply {
-                    let body = ForwardingRule::new()
-                        .set_name(rule)
-                        .set_description(&self.marker)
-                        .set_labels(self.labels())
-                        .set_ip_address(format!("projects/{p}/global/addresses/{}", n.address))
-                        .set_ip_protocol(forwarding_rule::IPProtocol::Tcp)
-                        .set_port_range(port)
-                        .set_target(target)
-                        .set_load_balancing_scheme(
-                            forwarding_rule::LoadBalancingScheme::ExternalManaged,
-                        );
-                    done(
-                        self.c
-                            .rules
-                            .insert()
-                            .set_project(p)
-                            .set_body(body)
-                            .poller()
-                            .until_done()
-                            .await,
-                        &format!("creating forwarding rule {rule}"),
+            ) {
+                Some(fr) if !marked(fr.description.as_deref(), &self.marker) => {
+                    return Err(Error::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "forwarding rule {rule} exists and was not created by runway for this app and stage"
+                        ),
                     )
-                    .await?;
+                    .permanent());
+                }
+                Some(_) => {}
+                None => {
+                    r.change(format!("+ forwarding rule {rule} (port {port})"));
+                    if self.apply {
+                        let body = ForwardingRule::new()
+                            .set_name(rule)
+                            .set_description(&self.marker)
+                            .set_labels(self.labels())
+                            .set_ip_address(format!("projects/{p}/global/addresses/{}", n.address))
+                            .set_ip_protocol(forwarding_rule::IPProtocol::Tcp)
+                            .set_port_range(port)
+                            .set_target(target)
+                            .set_load_balancing_scheme(
+                                forwarding_rule::LoadBalancingScheme::ExternalManaged,
+                            );
+                        done(
+                            crate::poll::with_timeout_ctrl_c(
+                                LRO_TIMEOUT,
+                                self.c
+                                    .rules
+                                    .insert()
+                                    .set_project(p)
+                                    .set_body(body)
+                                    .poller()
+                                    .until_done(),
+                                &format!("creating forwarding rule {rule}"),
+                            )
+                            .await?,
+                            &format!("creating forwarding rule {rule}"),
+                        )
+                        .await?;
+                    }
                 }
             }
         }
@@ -1262,6 +1385,7 @@ impl<'a> Engine<'a> {
                 "URL map {} (domains.load_balancer.url_map) does not exist",
                 e.url_map
             ))
+            .permanent()
         })?;
         let dropped = dropped_hosts(&live, &self.marker, &want.hosts);
         let (rules, matchers) = routes(p, &want.prefix, &self.marker, &want.hosts);
@@ -1402,11 +1526,24 @@ impl<'a> Engine<'a> {
         let wanted_backends: Vec<&str> = want.backends.iter().map(|b| b.backend.as_str()).collect();
         let wanted_negs: Vec<&str> = want.backends.iter().map(|b| b.neg.as_str()).collect();
         let lb_wanted = want.load_balanced();
-        let backends = match self.c.backends.list().set_project(p).send().await {
-            Ok(l) => l.items,
-            Err(e) if absent(&e) => Vec::new(),
-            Err(e) => return Err(api_error(e, "listing backend services")),
-        };
+        let mut backends = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let mut req = self.c.backends.list().set_project(p);
+            if !page_token.is_empty() {
+                req = req.set_page_token(page_token.clone());
+            }
+            let l = match req.send().await {
+                Ok(l) => l,
+                Err(e) if absent(&e) => break,
+                Err(e) => return Err(api_error(e, "listing backend services").hint(LB_HINT)),
+            };
+            backends.extend(l.items);
+            match l.next_page_token {
+                Some(t) if !t.is_empty() => page_token = t,
+                _ => break,
+            }
+        }
         for b in backends
             .iter()
             .filter(|b| marked(b.description.as_deref(), &self.marker))
@@ -1418,32 +1555,41 @@ impl<'a> Engine<'a> {
             r.change(format!("- backend service {name}"));
             if self.apply {
                 done(
-                    self.c
-                        .backends
-                        .delete()
-                        .set_project(p)
-                        .set_backend_service(&name)
-                        .poller()
-                        .until_done()
-                        .await,
+                    crate::poll::with_timeout_ctrl_c(
+                        LRO_TIMEOUT,
+                        self.c
+                            .backends
+                            .delete()
+                            .set_project(p)
+                            .set_backend_service(&name)
+                            .poller()
+                            .until_done(),
+                        &format!("deleting backend service {name}"),
+                    )
+                    .await?,
                     &format!("deleting backend service {name}"),
                 )
                 .await?;
             }
         }
-        let negs = match self
-            .c
-            .negs
-            .list()
-            .set_project(p)
-            .set_region(self.region)
-            .send()
-            .await
-        {
-            Ok(l) => l.items,
-            Err(e) if absent(&e) => Vec::new(),
-            Err(e) => return Err(api_error(e, "listing NEGs")),
-        };
+        let mut negs = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let mut req = self.c.negs.list().set_project(p).set_region(self.region);
+            if !page_token.is_empty() {
+                req = req.set_page_token(page_token.clone());
+            }
+            let l = match req.send().await {
+                Ok(l) => l,
+                Err(e) if absent(&e) => break,
+                Err(e) => return Err(api_error(e, "listing NEGs").hint(LB_HINT)),
+            };
+            negs.extend(l.items);
+            match l.next_page_token {
+                Some(t) if !t.is_empty() => page_token = t,
+                _ => break,
+            }
+        }
         for g in negs
             .iter()
             .filter(|g| marked(g.description.as_deref(), &self.marker))
@@ -1617,30 +1763,37 @@ impl<'a> Engine<'a> {
             .send()
             .await
         {
+            Ok(cm) if !self.owns_labels(&cm.labels) => Err(Error::new(
+                ErrorKind::Conflict,
+                format!("certificate map {map} exists and was not created by runway for this app and stage"),
+            )
+            .permanent()),
             Ok(_) => Ok(()),
             Err(e) if absent(&e) => {
                 if report {
                     r.change(format!("+ certificate map {map}"));
                 }
                 if self.apply {
-                    self.c
-                        .certs
-                        .create_certificate_map()
-                        .set_parent(self.certs_parent())
-                        .set_certificate_map_id(map)
-                        .set_certificate_map(
-                            CertificateMap::new()
-                                .set_description(&self.marker)
-                                .set_labels(self.labels()),
-                        )
-                        .poller()
-                        .until_done()
-                        .await
-                        .map_err(|e| api_error(e, "creating the certificate map"))?;
+                    cert_lro(
+                        self.c
+                            .certs
+                            .create_certificate_map()
+                            .set_parent(self.certs_parent())
+                            .set_certificate_map_id(map)
+                            .set_certificate_map(
+                                CertificateMap::new()
+                                    .set_description(&self.marker)
+                                    .set_labels(self.labels()),
+                            )
+                            .poller()
+                            .until_done(),
+                        "creating the certificate map",
+                    )
+                    .await?;
                 }
                 Ok(())
             }
-            Err(e) => Err(api_error(e, "reading the certificate map")),
+            Err(e) => Err(api_error(e, "reading the certificate map").hint(CERT_HINT)),
         }
     }
 
@@ -1673,30 +1826,36 @@ impl<'a> Engine<'a> {
                 .send()
                 .await
             {
+                Ok(a) if !self.owns_labels(&a.labels) => {
+                    return Err(Error::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "DNS authorization {auth_id} exists and was not created by runway for this app and stage"
+                        ),
+                    )
+                    .permanent());
+                }
                 Ok(a) => Some(a),
                 Err(e) if absent(&e) => {
                     r.change(format!("+ DNS authorization for {auth_domain}"));
                     if self.apply {
-                        self.c
-                            .certs
-                            .create_dns_authorization()
-                            .set_parent(&parent)
-                            .set_dns_authorization_id(&auth_id)
-                            .set_dns_authorization(
-                                DnsAuthorization::new()
-                                    .set_domain(&auth_domain)
-                                    .set_description(&self.marker)
-                                    .set_labels(self.labels()),
-                            )
-                            .poller()
-                            .until_done()
-                            .await
-                            .map_err(|e| {
-                                api_error(
-                                    e,
-                                    &format!("creating the DNS authorization for {auth_domain}"),
+                        cert_lro(
+                            self.c
+                                .certs
+                                .create_dns_authorization()
+                                .set_parent(&parent)
+                                .set_dns_authorization_id(&auth_id)
+                                .set_dns_authorization(
+                                    DnsAuthorization::new()
+                                        .set_domain(&auth_domain)
+                                        .set_description(&self.marker)
+                                        .set_labels(self.labels()),
                                 )
-                            })?;
+                                .poller()
+                                .until_done(),
+                            &format!("creating the DNS authorization for {auth_domain}"),
+                        )
+                        .await?;
                         Some(
                             self.c
                                 .certs
@@ -1704,13 +1863,17 @@ impl<'a> Engine<'a> {
                                 .set_name(&auth_name)
                                 .send()
                                 .await
-                                .map_err(|e| api_error(e, "reading the DNS authorization"))?,
+                                .map_err(|e| {
+                                    api_error(e, "reading the DNS authorization").hint(CERT_HINT)
+                                })?,
                         )
                     } else {
                         None
                     }
                 }
-                Err(e) => return Err(api_error(e, "reading a DNS authorization")),
+                Err(e) => {
+                    return Err(api_error(e, "reading a DNS authorization").hint(CERT_HINT));
+                }
             };
             match auth.as_ref().and_then(|a| a.dns_resource_record.as_ref()) {
                 Some(rec) => {
@@ -1730,11 +1893,54 @@ impl<'a> Engine<'a> {
                 .send()
                 .await
             {
+                Ok(c) if !self.owns_labels(&c.labels) => {
+                    return Err(Error::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "certificate {id} exists and was not created by runway for this app and stage"
+                        ),
+                    )
+                    .permanent());
+                }
                 Ok(c) => {
                     if let Some(certificate::Type::Managed(m)) = &c.r#type
                         && m.state != certificate::managed_certificate::State::Active
                     {
-                        r.notes.push(format!("certificate for {domain}: {:?} (issued once its DNS authorization record exists)", m.state));
+                        let state = m.state.name().unwrap_or("PROVISIONING");
+                        let issue = m
+                            .provisioning_issue
+                            .as_ref()
+                            .map(|pi| {
+                                let r = pi.reason.name().unwrap_or("UNKNOWN");
+                                if pi.details.is_empty() {
+                                    r.to_string()
+                                } else {
+                                    format!("{r}: {}", pi.details)
+                                }
+                            })
+                            .or_else(|| {
+                                m.authorization_attempt_info.iter().find_map(|a| {
+                                    let f = a
+                                        .failure_reason
+                                        .name()
+                                        .filter(|n| *n != "FAILURE_REASON_UNSPECIFIED")?;
+                                    if a.details.is_empty() {
+                                        Some(f.to_string())
+                                    } else {
+                                        Some(format!("{f}: {}", a.details))
+                                    }
+                                })
+                            });
+                        let detail = match (m.state == certificate::managed_certificate::State::Failed, issue) {
+                            (_, Some(why)) => why,
+                            (true, None) => format!(
+                                "provisioning failed; check `gcloud certificate-manager certificates describe {id} --project {}`",
+                                self.project
+                            ),
+                            (false, None) => "issued once its DNS authorization record propagates (usually 10-30 min)".into(),
+                        };
+                        r.notes
+                            .push(format!("certificate for {domain}: {state} ({detail})"));
                     }
                 }
                 Err(e) if absent(&e) => {
@@ -1743,26 +1949,30 @@ impl<'a> Engine<'a> {
                         let managed = certificate::ManagedCertificate::new()
                             .set_domains([domain.clone()])
                             .set_dns_authorizations([auth_name.clone()]);
-                        self.c
-                            .certs
-                            .create_certificate()
-                            .set_parent(&parent)
-                            .set_certificate_id(&id)
-                            .set_certificate(
-                                Certificate::new()
-                                    .set_description(&self.marker)
-                                    .set_labels(self.labels())
-                                    .set_managed(managed),
-                            )
-                            .poller()
-                            .until_done()
-                            .await
-                            .map_err(|e| {
-                                api_error(e, &format!("creating the certificate for {domain}"))
-                            })?;
+                        cert_lro(
+                            self.c
+                                .certs
+                                .create_certificate()
+                                .set_parent(&parent)
+                                .set_certificate_id(&id)
+                                .set_certificate(
+                                    Certificate::new()
+                                        .set_description(&self.marker)
+                                        .set_labels(self.labels())
+                                        .set_managed(managed),
+                                )
+                                .poller()
+                                .until_done(),
+                            &format!("creating the certificate for {domain}"),
+                        )
+                        .await?;
+                        r.notes.push(format!(
+                            "certificate for {domain}: provisioning (TLS activates 10-30 min after the DNS authorization record is live; check with `gcloud certificate-manager certificates describe {id} --project {}`)",
+                            self.project
+                        ));
                     }
                 }
-                Err(e) => return Err(api_error(e, "reading a certificate")),
+                Err(e) => return Err(api_error(e, "reading a certificate").hint(CERT_HINT)),
             }
             let entry_name = format!("{parent}/certificateMaps/{map}/certificateMapEntries/{id}");
             match self
@@ -1773,31 +1983,42 @@ impl<'a> Engine<'a> {
                 .send()
                 .await
             {
+                Ok(entry) if !self.owns_labels(&entry.labels) => {
+                    return Err(Error::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "certificate map entry {id} exists and was not created by runway for this app and stage"
+                        ),
+                    )
+                    .permanent());
+                }
                 Ok(_) => {}
                 Err(e) if absent(&e) => {
                     r.change(format!("+ certificate map entry for {domain}"));
                     if self.apply {
-                        self.c
-                            .certs
-                            .create_certificate_map_entry()
-                            .set_parent(format!("{parent}/certificateMaps/{map}"))
-                            .set_certificate_map_entry_id(&id)
-                            .set_certificate_map_entry(
-                                CertificateMapEntry::new()
-                                    .set_hostname(domain)
-                                    .set_certificates([cert_name.clone()])
-                                    .set_description(&self.marker)
-                                    .set_labels(self.labels()),
-                            )
-                            .poller()
-                            .until_done()
-                            .await
-                            .map_err(|e| {
-                                api_error(e, &format!("adding {domain} to certificate map {map}"))
-                            })?;
+                        cert_lro(
+                            self.c
+                                .certs
+                                .create_certificate_map_entry()
+                                .set_parent(format!("{parent}/certificateMaps/{map}"))
+                                .set_certificate_map_entry_id(&id)
+                                .set_certificate_map_entry(
+                                    CertificateMapEntry::new()
+                                        .set_hostname(domain)
+                                        .set_certificates([cert_name.clone()])
+                                        .set_description(&self.marker)
+                                        .set_labels(self.labels()),
+                                )
+                                .poller()
+                                .until_done(),
+                            &format!("adding {domain} to certificate map {map}"),
+                        )
+                        .await?;
                     }
                 }
-                Err(e) => return Err(api_error(e, "reading a certificate map entry")),
+                Err(e) => {
+                    return Err(api_error(e, "reading a certificate map entry").hint(CERT_HINT));
+                }
             }
         }
         Ok(records)
@@ -1831,18 +2052,37 @@ impl<'a> Engine<'a> {
         maps.sort();
         maps.dedup();
         for m in &maps {
-            let entries = match self
-                .c
-                .certs
-                .list_certificate_map_entries()
-                .set_parent(format!("{parent}/certificateMaps/{m}"))
-                .send()
-                .await
-            {
-                Ok(l) => l.certificate_map_entries,
-                Err(e) if absent(&e) => continue,
-                Err(e) => return Err(api_error(e, "listing certificate map entries")),
-            };
+            let mut entries = Vec::new();
+            let mut page_token = String::new();
+            let mut skip = false;
+            loop {
+                let mut req = self
+                    .c
+                    .certs
+                    .list_certificate_map_entries()
+                    .set_parent(format!("{parent}/certificateMaps/{m}"));
+                if !page_token.is_empty() {
+                    req = req.set_page_token(page_token.clone());
+                }
+                let l = match req.send().await {
+                    Ok(l) => l,
+                    Err(e) if absent(&e) => {
+                        skip = true;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(api_error(e, "listing certificate map entries").hint(CERT_HINT));
+                    }
+                };
+                entries.extend(l.certificate_map_entries);
+                if l.next_page_token.is_empty() {
+                    break;
+                }
+                page_token = l.next_page_token;
+            }
+            if skip {
+                continue;
+            }
             // Entries are wanted only in the map in use.
             let in_use = map == Some(m.as_str());
             for e in entries
@@ -1851,57 +2091,73 @@ impl<'a> Engine<'a> {
             {
                 r.change(format!("- certificate map entry {}", last(&e.name)));
                 if self.apply {
-                    self.c
-                        .certs
-                        .delete_certificate_map_entry()
-                        .set_name(&e.name)
-                        .poller()
-                        .until_done()
-                        .await
-                        .map_err(|err| api_error(err, "deleting a certificate map entry"))?;
+                    cert_lro(
+                        self.c
+                            .certs
+                            .delete_certificate_map_entry()
+                            .set_name(&e.name)
+                            .poller()
+                            .until_done(),
+                        "deleting a certificate map entry",
+                    )
+                    .await?;
                 }
             }
         }
-        let certs = match self
-            .c
-            .certs
-            .list_certificates()
-            .set_parent(&parent)
-            .send()
-            .await
-        {
-            Ok(l) => l.certificates,
-            Err(e) if absent(&e) => return Ok(stale),
-            Err(e) => return Err(api_error(e, "listing certificates")),
-        };
+        let mut certs = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let mut req = self.c.certs.list_certificates().set_parent(&parent);
+            if !page_token.is_empty() {
+                req = req.set_page_token(page_token.clone());
+            }
+            let l = match req.send().await {
+                Ok(l) => l,
+                Err(e) if absent(&e) => return Ok(stale),
+                Err(e) => return Err(api_error(e, "listing certificates").hint(CERT_HINT)),
+            };
+            certs.extend(l.certificates);
+            if l.next_page_token.is_empty() {
+                break;
+            }
+            page_token = l.next_page_token;
+        }
         for c in certs
             .into_iter()
             .filter(|c| self.owns_labels(&c.labels) && !is_wanted(&c.name))
         {
             r.change(format!("- certificate {}", last(&c.name)));
             if self.apply {
-                self.c
-                    .certs
-                    .delete_certificate()
-                    .set_name(&c.name)
-                    .poller()
-                    .until_done()
-                    .await
-                    .map_err(|e| api_error(e, "deleting a certificate"))?;
+                cert_lro(
+                    self.c
+                        .certs
+                        .delete_certificate()
+                        .set_name(&c.name)
+                        .poller()
+                        .until_done(),
+                    "deleting a certificate",
+                )
+                .await?;
             }
         }
-        let auths = match self
-            .c
-            .certs
-            .list_dns_authorizations()
-            .set_parent(&parent)
-            .send()
-            .await
-        {
-            Ok(l) => l.dns_authorizations,
-            Err(e) if absent(&e) => return Ok(stale),
-            Err(e) => return Err(api_error(e, "listing DNS authorizations")),
-        };
+        let mut auths = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let mut req = self.c.certs.list_dns_authorizations().set_parent(&parent);
+            if !page_token.is_empty() {
+                req = req.set_page_token(page_token.clone());
+            }
+            let l = match req.send().await {
+                Ok(l) => l,
+                Err(e) if absent(&e) => return Ok(stale),
+                Err(e) => return Err(api_error(e, "listing DNS authorizations").hint(CERT_HINT)),
+            };
+            auths.extend(l.dns_authorizations);
+            if l.next_page_token.is_empty() {
+                break;
+            }
+            page_token = l.next_page_token;
+        }
         for a in auths.into_iter().filter(|a| {
             self.owns_labels(&a.labels) && !wanted_auths.iter().any(|w| last(&a.name) == w)
         }) {
@@ -1910,39 +2166,47 @@ impl<'a> Engine<'a> {
                 stale.push((rec.name.clone(), rec.r#type.clone(), rec.data.clone()));
             }
             if self.apply {
-                self.c
-                    .certs
-                    .delete_dns_authorization()
-                    .set_name(&a.name)
-                    .poller()
-                    .until_done()
-                    .await
-                    .map_err(|e| api_error(e, "deleting a DNS authorization"))?;
+                cert_lro(
+                    self.c
+                        .certs
+                        .delete_dns_authorization()
+                        .set_name(&a.name)
+                        .poller()
+                        .until_done(),
+                    "deleting a DNS authorization",
+                )
+                .await?;
             }
         }
         // The map runway created, once no domain needs it.
         if !(want.mode == DomainMode::LoadBalancer && want.load_balanced()) {
             let name = format!("{parent}/certificateMaps/{}", n.certificate_map);
-            if let Ok(cm) = self
+            match self
                 .c
                 .certs
                 .get_certificate_map()
                 .set_name(&name)
                 .send()
                 .await
-                && self.owns_labels(&cm.labels)
             {
-                r.change(format!("- certificate map {}", n.certificate_map));
-                if self.apply {
-                    self.c
-                        .certs
-                        .delete_certificate_map()
-                        .set_name(&name)
-                        .poller()
-                        .until_done()
-                        .await
-                        .map_err(|e| api_error(e, "deleting the certificate map"))?;
+                Ok(cm) if self.owns_labels(&cm.labels) => {
+                    r.change(format!("- certificate map {}", n.certificate_map));
+                    if self.apply {
+                        cert_lro(
+                            self.c
+                                .certs
+                                .delete_certificate_map()
+                                .set_name(&name)
+                                .poller()
+                                .until_done(),
+                            "deleting the certificate map",
+                        )
+                        .await?;
+                    }
                 }
+                Ok(_) => {}
+                Err(e) if absent(&e) => {}
+                Err(e) => return Err(api_error(e, "reading the certificate map").hint(CERT_HINT)),
             }
         }
         Ok(stale)
@@ -2050,16 +2314,23 @@ impl<'a> Engine<'a> {
                                     elsewhere("runway may not write to"),
                                     true,
                                 ),
-                                Err(e) if e.http_status_code() == Some(400) => push(
-                                    name,
-                                    kind,
-                                    data,
-                                    format!(
-                                        "not accepted by zone {} (is {name} in it?): create it elsewhere",
-                                        zone.zone
-                                    ),
-                                    true,
-                                ),
+                                Err(e) if e.http_status_code() == Some(400) => {
+                                    let why = e
+                                        .status()
+                                        .map(|s| s.message.clone())
+                                        .filter(|m| !m.is_empty())
+                                        .unwrap_or_else(|| e.to_string());
+                                    push(
+                                        name,
+                                        kind,
+                                        data,
+                                        format!(
+                                            "not accepted by zone {} ({why}): create it elsewhere",
+                                            zone.zone
+                                        ),
+                                        true,
+                                    )
+                                }
                                 Err(e) => {
                                     return Err(api_error(
                                         e,
@@ -2147,7 +2418,11 @@ impl<'a> Engine<'a> {
                         "DNS: delete {kind} {name} yourself (runway may not write to zone {})",
                         zone.zone
                     )),
-                    Err(e) => return Err(api_error(e, &format!("deleting DNS record {name}"))),
+                    Err(e) => {
+                        return Err(
+                            api_error(e, &format!("deleting DNS record {name}")).hint(DNS_HINT)
+                        );
+                    }
                 }
             }
         }

@@ -437,7 +437,7 @@ fn secret_files(spec: &ServiceSpec) -> impl Iterator<Item = (String, &str, &str,
 }
 
 /// `secret-<key>` as a valid volume name.
-fn secret_volume_name(key: &str) -> String {
+pub(crate) fn secret_volume_name(key: &str) -> String {
     let mut n: String = format!("secret-{key}")
         .to_ascii_lowercase()
         .chars()
@@ -1118,21 +1118,80 @@ pub fn readiness(svc: &Service) -> Readiness {
         };
     }
     match term.state {
+        condition::State::ConditionFailed => Readiness::Failed {
+            message: failure_details(svc),
+        },
         condition::State::ConditionSucceeded
             if svc.observed_generation == svc.generation
                 && svc.latest_ready_revision == svc.latest_created_revision =>
         {
             Readiness::Ready
         }
-        condition::State::ConditionFailed => Readiness::Failed {
-            message: failure_details(svc),
-        },
+        condition::State::ConditionSucceeded if svc.observed_generation != svc.generation => {
+            Readiness::Reconciling {
+                message: format!(
+                    "waiting for generation {} (observed {})",
+                    svc.generation, svc.observed_generation
+                ),
+            }
+        }
         condition::State::ConditionSucceeded => Readiness::Failed {
             message: format!(
                 "latest revision {} is not serving (serving: {})",
                 short_revision(&svc.latest_created_revision),
                 short_revision(&svc.latest_ready_revision)
             ),
+        },
+        _ => Readiness::Reconciling {
+            message: condition_message(&term),
+        },
+    }
+}
+
+/// Readiness for service-level / traffic-only updates that did not create a new
+/// revision: a previous failed revision (`latest_created_revision !=
+/// latest_ready_revision`) does not mean the traffic/service update failed as
+/// long as the target generation was observed and traffic reconciled.
+pub fn readiness_service_only(svc: &Service) -> Readiness {
+    let term = svc.terminal_condition.clone().unwrap_or_default();
+    if svc.reconciling {
+        return Readiness::Reconciling {
+            message: if term.message.is_empty() {
+                "reconciling".into()
+            } else {
+                term.message.clone()
+            },
+        };
+    }
+    if svc.observed_generation != svc.generation {
+        return Readiness::Reconciling {
+            message: format!(
+                "waiting for generation {} (observed {})",
+                svc.generation, svc.observed_generation
+            ),
+        };
+    }
+    let routes_failed = svc
+        .conditions
+        .iter()
+        .find(|c| c.r#type == "RoutesReady" && c.state == condition::State::ConditionFailed);
+    if let Some(rf) = routes_failed {
+        return Readiness::Failed {
+            message: condition_message(rf),
+        };
+    }
+    match term.state {
+        condition::State::ConditionSucceeded => Readiness::Ready,
+        condition::State::ConditionFailed
+            if !svc.latest_ready_revision.is_empty()
+                && svc.latest_created_revision != svc.latest_ready_revision =>
+        {
+            // A stale failed latest_created_revision keeps terminal_condition
+            // failed even after a valid traffic-only update succeeds.
+            Readiness::Ready
+        }
+        condition::State::ConditionFailed => Readiness::Failed {
+            message: failure_details(svc),
         },
         _ => Readiness::Reconciling {
             message: condition_message(&term),
@@ -1227,7 +1286,12 @@ pub fn status(svc: &Service, app: &str, stage: &str) -> ServiceStatus {
     let image = svc
         .template
         .as_ref()
-        .and_then(|t| t.containers.first())
+        .and_then(|t| {
+            t.containers
+                .iter()
+                .find(|c| !c.ports.is_empty())
+                .or_else(|| t.containers.first())
+        })
         .map(|c| c.image.clone());
     ServiceStatus {
         name: svc.name.clone(),
@@ -2329,5 +2393,18 @@ pub(crate) mod tests {
 
         let stale = ready.clone().set_latest_ready_revision("r-1");
         assert!(matches!(readiness(&stale), Readiness::Failed { .. }));
+
+        let waiting_gen = ready.clone().set_observed_generation(1);
+        assert!(matches!(
+            readiness(&waiting_gen),
+            Readiness::Reconciling { .. }
+        ));
+        assert!(matches!(
+            readiness_service_only(&waiting_gen),
+            Readiness::Reconciling { .. }
+        ));
+        // A stale failed revision does not fail a traffic/service-only update once
+        // observed_generation catches up and RoutesReady is not failed.
+        assert_eq!(readiness_service_only(&failed), Readiness::Ready);
     }
 }

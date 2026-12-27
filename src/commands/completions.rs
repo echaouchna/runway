@@ -77,16 +77,31 @@ pub fn xonsh_script(cmd: &clap::Command) -> String {
     let mut values = BTreeMap::new();
     let global = flags(cmd, &mut values);
     let mut subs = BTreeMap::new();
+    let mut nested = BTreeMap::new();
+    let mut nested_flags = BTreeMap::new();
     let mut positional = BTreeMap::new();
     for sc in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
-        subs.insert(sc.get_name().to_string(), flags(sc, &mut values));
+        let name = sc.get_name().to_string();
+        subs.insert(name.clone(), flags(sc, &mut values));
+        let children: Vec<String> = sc
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| {
+                let cname = c.get_name().to_string();
+                nested_flags.insert(format!("{name} {cname}"), flags(c, &mut values));
+                cname
+            })
+            .collect();
+        if !children.is_empty() {
+            nested.insert(name.clone(), children);
+        }
         let pv: Vec<String> = sc
             .get_positionals()
             .flat_map(|a| a.get_possible_values())
             .map(|v| v.get_name().to_string())
             .collect();
         if !pv.is_empty() {
-            positional.insert(sc.get_name().to_string(), pv);
+            positional.insert(name, pv);
         }
     }
     let positional_py: Vec<String> = positional
@@ -97,18 +112,32 @@ pub fn xonsh_script(cmd: &clap::Command) -> String {
         .iter()
         .map(|(k, v)| format!("    {k:?}: {},", py_list(v)))
         .collect();
+    let nested_py: Vec<String> = nested
+        .iter()
+        .map(|(k, v)| format!("    {k:?}: {},", py_list(v)))
+        .collect();
+    let nested_flags_py: Vec<String> = nested_flags
+        .iter()
+        .map(|(k, v)| format!("    {k:?}: {},", py_list(v)))
+        .collect();
     let values_py: Vec<String> = values
         .iter()
         .map(|(k, v)| format!("    {k:?}: {},", py_list(v)))
         .collect();
     format!(
-        r#"# runway completions for xonsh. Load with:  source-auto (runway completions xonsh)
-# or save to a file and `source` it from ~/.xonshrc.
+        r#"# runway completions for xonsh.
+# Save to ~/.config/xonsh/runway.xsh and add `source ~/.config/xonsh/runway.xsh` to ~/.xonshrc.
 from xonsh.completers.tools import contextual_command_completer
 
 _RUNWAY_GLOBAL = {global}
 _RUNWAY_SUBCOMMANDS = {{
 {subs}
+}}
+_RUNWAY_NESTED = {{
+{nested}
+}}
+_RUNWAY_NESTED_FLAGS = {{
+{nested_flags}
 }}
 _RUNWAY_VALUES = {{
 {values}
@@ -130,6 +159,14 @@ def _runway_completer(ctx):
     sub = next((w for w in words if w in _RUNWAY_SUBCOMMANDS), None)
     if sub is None and not prefix.startswith("-"):
         return {{s for s in _RUNWAY_SUBCOMMANDS if s.startswith(prefix)}}
+    if sub in _RUNWAY_NESTED:
+        idx = words.index(sub)
+        sub2 = next((w for w in words[idx + 1 :] if w in _RUNWAY_NESTED[sub]), None)
+        if sub2 is None and not prefix.startswith("-"):
+            return {{s for s in _RUNWAY_NESTED[sub] if s.startswith(prefix)}}
+        if sub2 is not None:
+            opts = list(_RUNWAY_GLOBAL) + _RUNWAY_NESTED_FLAGS.get(f"{{sub}} {{sub2}}", [])
+            return {{o for o in opts if o.startswith(prefix)}}
     if sub in _RUNWAY_POSITIONAL and not prefix.startswith("-"):
         return {{v for v in _RUNWAY_POSITIONAL[sub] if v.startswith(prefix)}}
     opts = list(_RUNWAY_GLOBAL) + (_RUNWAY_SUBCOMMANDS[sub] if sub else [])
@@ -145,6 +182,8 @@ except ImportError:
 "#,
         global = py_list(&global),
         subs = subs_py.join("\n"),
+        nested = nested_py.join("\n"),
+        nested_flags = nested_flags_py.join("\n"),
         values = values_py.join("\n"),
         positional = positional_py.join("\n"),
     )

@@ -334,6 +334,8 @@ impl Target {
                     };
                     let wanted = next.encode();
                     let mut svc = svc;
+                    svc.annotations
+                        .retain(|k, _| !crate::gcp::run::is_reserved_key(k));
                     match &wanted {
                         Some(v) => svc.annotations.insert(ANNOTATION_LEASE.into(), v.clone()),
                         None => svc.annotations.remove(ANNOTATION_LEASE),
@@ -369,6 +371,8 @@ impl Target {
                     };
                     let wanted = next.encode();
                     let mut job = job;
+                    job.annotations
+                        .retain(|k, _| !crate::gcp::run::is_reserved_key(k));
                     match &wanted {
                         Some(v) => job.annotations.insert(ANNOTATION_LEASE.into(), v.clone()),
                         None => job.annotations.remove(ANNOTATION_LEASE),
@@ -489,6 +493,8 @@ struct State {
     target: String,
     /// Full resource name of the workload holding the lease.
     target_name: String,
+    stage: String,
+    holder_id: String,
     /// Not locked (no holder runway owns): nothing to lose.
     active: bool,
     /// The holder did not exist: the lease goes into its creation.
@@ -512,6 +518,8 @@ impl Held {
         Held(Arc::new(State {
             target: String::new(),
             target_name: String::new(),
+            stage: String::new(),
+            holder_id: String::new(),
             active: false,
             pending: AtomicBool::new(false),
             lost: AtomicBool::new(false),
@@ -531,6 +539,25 @@ impl Held {
         Some(self.0.write.lock().await)
     }
 
+    /// Verifies that the freshly-read live holder still carries this run's
+    /// lease (catching `runway unlock --yes` between renewal ticks).
+    pub fn verify_on(
+        &self,
+        name: &str,
+        annotations: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        let s = &self.0;
+        if !s.active || s.target_name != name || s.pending.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let live = Lease::decode(annotations.get(ANNOTATION_LEASE).map(String::as_str));
+        if live.holder(&s.holder_id, Timestamp::now()).is_none() {
+            s.lost.store(true, Ordering::SeqCst);
+            return self.check();
+        }
+        Ok(())
+    }
+
     /// Fails when the lease was lost (taken over, removed, or about to
     /// expire without a renewal): the run must change nothing more.
     pub fn check(&self) -> Result<()> {
@@ -538,6 +565,11 @@ impl Held {
         if !s.active {
             return Ok(());
         }
+        let stage = if s.stage.is_empty() {
+            "<stage>"
+        } else {
+            s.stage.as_str()
+        };
         let lost = |why: &str| {
             Error::new(
                 ErrorKind::Conflict,
@@ -547,7 +579,9 @@ impl Held {
                 ),
             )
             .permanent()
-            .hint("another run may hold the stage now: check with `runway unlock --stage <stage>`, then re-run")
+            .hint(format!(
+                "another run may hold the stage now: check with `runway unlock --stage {stage}`, then re-run"
+            ))
         };
         if s.lost.load(Ordering::SeqCst) {
             return Err(lost("taken over or removed"));
@@ -692,7 +726,7 @@ impl Guard {
                             target.short()
                         ));
                     }
-                    self.activate(target);
+                    self.activate(target, stage);
                     return Ok(());
                 }
                 Some(Err(None)) => {
@@ -716,7 +750,7 @@ impl Guard {
                     } else {
                         p.info(format!("took the {mode} lease on {}", target.short()));
                     }
-                    self.activate(target);
+                    self.activate(target, stage);
                     return Ok(());
                 }
                 Some(Err(Some(blockers))) => {
@@ -760,7 +794,11 @@ impl Guard {
                         ));
                         last_told = Some((std::time::Instant::now(), blockers));
                     }
-                    tokio::time::sleep(poll.min(timeout.saturating_sub(waited))).await;
+                    crate::poll::sleep_or_cancel(
+                        poll.min(timeout.saturating_sub(waited)),
+                        &format!("waiting for the {mode} lease on {}", target.short()),
+                    )
+                    .await?;
                     poll = (poll * 2).min(Duration::from_secs(10));
                 }
             }
@@ -768,7 +806,7 @@ impl Guard {
     }
 
     /// Starts renewing (once) on `target`.
-    fn activate(&mut self, target: &Target) {
+    fn activate(&mut self, target: &Target, stage: &str) {
         if self.target.is_none() {
             self.target = Some(target.clone());
             let pending = self.state.pending.load(Ordering::SeqCst);
@@ -776,6 +814,8 @@ impl Guard {
             self.state = Arc::new(State {
                 target: target.short().to_string(),
                 target_name: target.name().to_string(),
+                stage: stage.to_string(),
+                holder_id: self.id.clone(),
                 active: true,
                 pending: AtomicBool::new(pending),
                 lost: AtomicBool::new(false),
@@ -1077,6 +1117,8 @@ mod tests {
         let held = Held(Arc::new(State {
             target: "shop-prod".into(),
             target_name: "projects/p/locations/r/services/shop-prod".into(),
+            stage: "prod".into(),
+            holder_id: "h1".into(),
             active: true,
             pending: AtomicBool::new(false),
             lost: AtomicBool::new(false),

@@ -310,22 +310,77 @@ impl Refs<'_> {
         Ok(out)
     }
 
-    /// A workflow file: only `${runway.…}` is runway's; errors give the line.
+    /// A workflow file: only `${runway.…}` outside YAML comments is runway's;
+    /// errors give the line and show `${runway.…}` in available variables.
     pub fn source(&self, s: &str, targets: &mut Vec<WorkflowTarget>) -> Result<Template, String> {
         let mut out = Template::default();
-        let mut rest = s;
-        while let Some(i) = rest.find(INLINE_PREFIX) {
-            out.push_text(&rest[..i]);
-            let line = s[..s.len() - rest.len() + i].matches('\n').count() + 1;
-            let r = &rest[i + INLINE_PREFIX.len()..];
-            let end = r
-                .find('}')
-                .ok_or_else(|| format!("line {line}: unterminated `{INLINE_PREFIX}`"))?;
-            self.add(&mut out, r[..end].trim(), targets)
-                .map_err(|e| format!("line {line}: {}", e.replace("`${", "`${runway.")))?;
-            rest = &r[end + 1..];
+        let mut line: usize = 1;
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        let mut seg_start = 0;
+        let mut in_single = false;
+        let mut in_double = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\n' {
+                in_single = false;
+                in_double = false;
+                line += 1;
+                i += 1;
+                continue;
+            }
+            if !in_single && !in_double {
+                // YAML comment: `#` at line start or preceded by whitespace.
+                if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r')) {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'\'' {
+                    in_single = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = true;
+                    i += 1;
+                    continue;
+                }
+            } else if in_single && b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+                i += 1;
+                continue;
+            } else if in_double {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = false;
+                    i += 1;
+                    continue;
+                }
+            }
+            if s[i..].starts_with(INLINE_PREFIX) {
+                out.push_text(&s[seg_start..i]);
+                let after = &s[i + INLINE_PREFIX.len()..];
+                let end = after
+                    .find('}')
+                    .ok_or_else(|| format!("line {line}: unterminated `{INLINE_PREFIX}`"))?;
+                self.add(&mut out, after[..end].trim(), targets)
+                    .map_err(|e| format!("line {line}: {}", e.replace("${", "${runway.")))?;
+                i += INLINE_PREFIX.len() + end + 1;
+                seg_start = i;
+                continue;
+            }
+            i += 1;
         }
-        out.push_text(rest);
+        out.push_text(&s[seg_start..]);
         Ok(out)
     }
 
@@ -433,9 +488,16 @@ pub(super) fn resolve_workflows(
             continue;
         }
         let mut layers = defaults.clone();
-        let base = format!("workflows.{key}");
+        let base = if raw.workflows.contains_key(key) {
+            format!("workflows.{key}")
+        } else {
+            format!("stages.{stage}.workflows.{key}")
+        };
         if raw.workflows.contains_key(key) {
-            layers.push((raw.workflows[key].as_ref().unwrap_or(&empty), base.clone()));
+            layers.push((
+                raw.workflows[key].as_ref().unwrap_or(&empty),
+                format!("workflows.{key}"),
+            ));
         }
         if let Some(Some(w)) = st.workflows.get(key) {
             layers.push((w, format!("stages.{stage}.workflows.{key}")));
@@ -507,9 +569,9 @@ pub(super) fn resolve_workflows(
                     Some(v) => {
                         env_raw.insert(k.clone(), (v.clone(), path));
                     }
-                    None if i == 0 || !p.starts_with("stages.") => d.error(
+                    None if i == 0 => d.error(
                         path,
-                        "value must not be null (null is only meaningful in stage overrides, to remove an inherited key)",
+                        "value must not be null (null is only meaningful in overrides, to remove an inherited key)",
                     ),
                     None => {
                         env_raw.remove(k);
@@ -590,11 +652,21 @@ pub(super) fn resolve_workflows(
             .as_ref()
             .and_then(|(i, _)| i.create)
             .unwrap_or(given.is_none());
-        if create && validate::service_account_project(&service_account).is_none() {
-            d.error(
-                format!("{base}.identity.create"),
-                "only user-managed service accounts (NAME@PROJECT.iam.gserviceaccount.com) can be created",
-            );
+        if create {
+            if validate::service_account_project(&service_account).is_none() {
+                d.error(
+                    format!("{base}.identity.create"),
+                    "only user-managed service accounts (NAME@PROJECT.iam.gserviceaccount.com) can be created",
+                );
+            } else if let Err(e) = validate::service_account_id(&service_account) {
+                d.error(
+                    given
+                        .as_ref()
+                        .map(|(_, p)| p.clone())
+                        .unwrap_or_else(|| format!("{base}.service_account")),
+                    e,
+                );
+            }
         }
         let identity = match raw_identity {
             None => IdentityConfig {

@@ -108,6 +108,48 @@ pub(crate) fn print_traffic(lines: &[run::TrafficLine]) {
 
 pub async fn run(ctx: &Context, args: InfoArgs) -> Result<()> {
     let resolved = load(ctx, &args.stage.stage, &Overrides::default())?;
+    let svc_only: Vec<_> = resolved
+        .select(&args.stage.only)?
+        .into_iter()
+        .filter(|d| !d.is_job())
+        .collect();
+    // On a job-only stage with workflows, still allow `runway info` to inspect workflows.
+    if svc_only.is_empty() && !resolved.workflows.is_empty() {
+        let d = resolved.first();
+        let session = crate::commands::connect(ctx, d).await?;
+        let flows = workflows(&session, &resolved).await?;
+        match ctx.output {
+            OutputFormat::Json => print_json(&serde_json::json!({
+                "app": d.app,
+                "stage": d.stage,
+                "project": d.project,
+                "region": d.region,
+                "workflows": flows,
+            })),
+            OutputFormat::Text => {
+                let p = crate::style::out();
+                println!(
+                    "Stage:     {} ({}/{})",
+                    p.bold(&d.stage),
+                    d.project,
+                    d.region
+                );
+                println!("Workflows:");
+                for w in &flows {
+                    let state = match w.state.as_str() {
+                        "active" => p.green(&w.state),
+                        other => p.yellow(other),
+                    };
+                    let rev = match w.revision.is_empty() {
+                        true => String::new(),
+                        false => format!(", revision {}", w.revision),
+                    };
+                    println!("  {} ({}): {state}{rev}", p.bold(&w.id), w.region);
+                }
+            }
+        }
+        return Ok(());
+    }
     let d = crate::commands::one(&resolved, &args.stage.only, false)?;
     let session = crate::commands::connect(ctx, d).await?;
     let client = build_client!(Services, session)?;

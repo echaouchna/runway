@@ -1,6 +1,49 @@
 //! Bounded polling with exponential backoff and Ctrl-C cancellation.
 
+use crate::error::{Error, ErrorKind, Result};
+use std::future::Future;
 use std::time::{Duration, Instant};
+
+/// Runs `fut`, returning `ErrorKind::Interrupted` immediately on Ctrl-C so
+/// callers can unwind and release leases cleanly.
+pub async fn with_ctrl_c<T>(fut: impl Future<Output = Result<T>>, what: &str) -> Result<T> {
+    tokio::select! {
+        res = fut => res,
+        _ = tokio::signal::ctrl_c() => Err(Error::new(
+            ErrorKind::Interrupted,
+            format!("interrupted while {what}"),
+        )),
+    }
+}
+
+/// Runs `fut` with both a timeout and Ctrl-C cancellation.
+pub async fn with_timeout_ctrl_c<T, E>(
+    timeout: Duration,
+    fut: impl Future<Output = std::result::Result<T, E>>,
+    what: &str,
+) -> Result<std::result::Result<T, E>> {
+    tokio::select! {
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(inner) => Ok(inner),
+            Err(_) => Err(Error::new(ErrorKind::Timeout, format!("timed out while {what}"))),
+        },
+        _ = tokio::signal::ctrl_c() => Err(Error::new(
+            ErrorKind::Interrupted,
+            format!("interrupted while {what}"),
+        )),
+    }
+}
+
+/// Sleeps for `d`, returning `ErrorKind::Interrupted` on Ctrl-C.
+pub async fn sleep_or_cancel(d: Duration, what: &str) -> Result<()> {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => Ok(()),
+        _ = tokio::signal::ctrl_c() => Err(Error::new(
+            ErrorKind::Interrupted,
+            format!("interrupted while {what}"),
+        )),
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PollConfig {

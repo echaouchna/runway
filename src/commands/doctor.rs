@@ -89,18 +89,29 @@ pub fn required_apis(d: &Deployment) -> Vec<String> {
     crate::provision::required_apis(d)
 }
 
-/// Project-level permissions the deploying principal needs.
+/// Project-level permissions the deploying principal needs for one workload.
 pub fn required_project_permissions(d: &Deployment) -> Vec<&'static str> {
-    let mut p = vec![
-        "run.services.get",
-        "run.services.create",
-        "run.services.update",
-        "run.services.getIamPolicy",
-        "run.operations.get",
-        "run.revisions.get",
-        "logging.logEntries.list",
-    ];
-    if d.service.public || d.service.iap.enabled {
+    let mut p = if d.is_job() {
+        vec![
+            "run.jobs.get",
+            "run.jobs.create",
+            "run.jobs.update",
+            "run.operations.get",
+            "logging.logEntries.list",
+        ]
+    } else {
+        vec![
+            "run.services.get",
+            "run.services.create",
+            "run.services.update",
+            "run.services.getIamPolicy",
+            "run.operations.get",
+            "run.revisions.get",
+            "logging.logEntries.list",
+        ]
+    };
+    if !d.is_job() && (d.service.public || d.service.iap.enabled || !d.service.invokers.is_empty())
+    {
         p.push("run.services.setIamPolicy");
     }
     let creates_build = matches!(&d.artifact, Artifact::Build(b) if b.create_resources);
@@ -123,6 +134,12 @@ pub fn required_project_permissions(d: &Deployment) -> Vec<&'static str> {
     if creates_build || !d.buckets.is_empty() {
         p.push("storage.buckets.create");
     }
+    if !d.secrets.is_empty() {
+        p.extend([
+            "secretmanager.secrets.create",
+            "secretmanager.secrets.setIamPolicy",
+        ]);
+    }
     // Repository creation is checked after observing the repository, in its
     // own project. Existing repositories do not require this permission.
     if d.apis.enable {
@@ -142,6 +159,49 @@ pub fn required_project_permissions(d: &Deployment) -> Vec<&'static str> {
         ]);
     }
     p
+}
+
+/// Union of project permissions needed across all selected workloads, schedules,
+/// and stage-level resources.
+fn stage_project_permissions(
+    r: &crate::config::Resolved,
+    selected: &[&Deployment],
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let mut add = |perm: &'static str| {
+        if !out.contains(&perm) {
+            out.push(perm);
+        }
+    };
+    for w in selected {
+        for perm in required_project_permissions(w) {
+            add(perm);
+        }
+    }
+    if !r.schedules.is_empty() {
+        for perm in [
+            "cloudscheduler.jobs.get",
+            "cloudscheduler.jobs.list",
+            "cloudscheduler.jobs.create",
+            "cloudscheduler.jobs.update",
+        ] {
+            add(perm);
+        }
+        if r.scheduler.as_ref().is_some_and(|sc| sc.create) {
+            add("iam.serviceAccounts.create");
+        }
+        // Schedules calling services/jobs grant invoker on the target.
+        if r.schedules
+            .iter()
+            .any(|s| matches!(s.target, crate::config::ScheduleTarget::Service { .. }))
+        {
+            add("run.services.setIamPolicy");
+        }
+    }
+    if !r.workflows.is_empty() && r.workflows.iter().any(|w| !w.service_urls().is_empty()) {
+        add("run.services.setIamPolicy");
+    }
+    out
 }
 
 /// Who makes a call: the impersonated account, else the caller's own
@@ -359,11 +419,13 @@ pub async fn run(ctx: &Context, args: DoctorArgs) -> Result<()> {
             Ok::<_, crate::error::Error>((w.name().to_string(), out))
         }
     };
+    let stage_perms = stage_project_permissions(&resolved, &selected);
+    let any_needs_set_iam = stage_perms.contains(&"run.services.setIamPolicy");
     let (principal, project, apis, perms, push, workflows, per_workload) = tokio::join!(
         principal(&session, &token),
         check_project(&session, &d),
         check_apis(&session, &d, &apis),
-        check_permissions(&session, &d),
+        check_permissions(&session, &d, &stage_perms, any_needs_set_iam),
         check_push_account(&session, &d),
         check_workflows(&session, &resolved),
         futures::future::join_all(selected.iter().map(|w| workload_checks(w))),
@@ -480,14 +542,18 @@ async fn check_apis(session: &Session, d: &Deployment, apis: &[String]) -> Resul
 }
 
 /// Deployer permissions on the project.
-async fn check_permissions(session: &Session, d: &Deployment) -> Result<Report> {
+async fn check_permissions(
+    session: &Session,
+    d: &Deployment,
+    wanted: &[&'static str],
+    any_needs_set_iam: bool,
+) -> Result<Report> {
     let mut r = Report::default();
     let project_name = format!("projects/{}", d.project);
     // 5. Deployer permissions on the project.
     let projects = build_client!(Projects, session)?;
-    let wanted = required_project_permissions(d);
     let mut probe: Vec<String> = wanted.iter().map(|s| s.to_string()).collect();
-    if !d.service.public {
+    if !any_needs_set_iam && !d.is_job() {
         probe.push("run.services.setIamPolicy".into());
     }
     match projects
@@ -526,7 +592,8 @@ async fn check_permissions(session: &Session, d: &Deployment) -> Result<Report> 
                     project_grants(&who, &d.project, &missing),
                 );
             }
-            if !d.service.public
+            if !any_needs_set_iam
+                && !d.is_job()
                 && !resp
                     .permissions
                     .iter()
@@ -711,11 +778,17 @@ async fn check_accounts(
                     Ok(p) if p.permissions.iter().any(|x| x == "iam.serviceAccounts.actAs") => {
                         r.pass(*label, format!("{email} exists; deployer can act as it"))
                     }
-                    Ok(_) => r.fail(
-                        *label,
-                        format!("deployer cannot act as {email}"),
-                        format!("gcloud iam service-accounts add-iam-policy-binding {email} --member=<deployer> --role=roles/iam.serviceAccountUser"),
-                    ),
+                    Ok(_) => {
+                        let who = Who::of(session);
+                        r.fail(
+                            *label,
+                            format!("{} cannot act as {email}", who.name),
+                            format!(
+                                "gcloud iam service-accounts add-iam-policy-binding {email} --member={} --role=roles/iam.serviceAccountUser",
+                                who.member
+                            ),
+                        )
+                    }
                     Err(e) => r.warn(*label, format!("cannot test actAs on {email}: {}", short_err(&e)), "verify roles/iam.serviceAccountUser manually"),
                 }
             }
@@ -1250,14 +1323,25 @@ async fn check_bucket(session: &Session, d: &Deployment) -> Result<Report> {
     Ok(r)
 }
 
-/// Secret versions and accessor grants.
+/// Secret versions and accessor grants (including sidecar secrets).
 async fn check_secrets(session: &Session, d: &Deployment) -> Result<Report> {
     let mut r = Report::default();
     // 8. Secrets.
-    if !d.service.secrets.is_empty() {
+    let all_secrets: Vec<(String, &crate::config::SecretRef)> = d
+        .service
+        .secrets
+        .iter()
+        .map(|(k, s)| (k.clone(), s))
+        .chain(d.service.sidecars.iter().flat_map(|(sc_name, sc)| {
+            sc.secrets
+                .iter()
+                .map(move |(k, s)| (format!("{sc_name}.{k}"), s))
+        }))
+        .collect();
+    if !all_secrets.is_empty() {
         let sm = build_client!(SecretManagerService, session)?;
         let sm = &sm;
-        let parts = futures::future::join_all(d.service.secrets.iter().map(|(env, s)| async move {
+        let parts = futures::future::join_all(all_secrets.into_iter().map(|(env, s)| async move {
             let mut r = Report::default();
             let secret_name = if s.secret.starts_with("projects/") {
                 s.secret.clone()
@@ -1266,8 +1350,37 @@ async fn check_secrets(session: &Session, d: &Deployment) -> Result<Report> {
             };
             let label = format!("secret {env}");
             let version = format!("{secret_name}/versions/{}", s.version);
-            match sm.get_secret_version().set_name(&version).send().await {
-                Ok(v) if v.state == google_cloud_secretmanager_v1::model::secret_version::State::Enabled => {
+            // Unpinned `pin_latest` secrets resolve to the newest ENABLED version
+            // at deploy time, even if `latest` itself is Disabled.
+            let version_check = if s.pin_latest && s.version == "latest" {
+                match sm
+                    .list_secret_versions()
+                    .set_parent(&secret_name)
+                    .set_filter("state:ENABLED")
+                    .set_page_size(1)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => match resp.versions.into_iter().next() {
+                        Some(v) => Ok(Ok(v)),
+                        None => Ok(Err("has no enabled version".to_string())),
+                    },
+                    Err(e) => Err(e),
+                }
+            } else {
+                match sm.get_secret_version().set_name(&version).send().await {
+                    Ok(v)
+                        if v.state
+                            == google_cloud_secretmanager_v1::model::secret_version::State::Enabled =>
+                    {
+                        Ok(Ok(v))
+                    }
+                    Ok(v) => Ok(Err(format!("{version} is {:?}", v.state))),
+                    Err(e) => Err(e),
+                }
+            };
+            match version_check {
+                Ok(Ok(v)) => {
                     let member = format!("serviceAccount:{}", d.service.service_account);
                     let granted = match sm.get_iam_policy().set_resource(&secret_name).send().await {
                         Ok(p) => Some(p.bindings.iter().any(|b| {
@@ -1278,16 +1391,21 @@ async fn check_secrets(session: &Session, d: &Deployment) -> Result<Report> {
                         })),
                         Err(_) => None,
                     };
+                    let ver_label = if v.name.is_empty() {
+                        format!("{secret_name}/versions/{}", s.version)
+                    } else {
+                        v.name.clone()
+                    };
                     match granted {
-                        Some(true) => r.pass(label, format!("{version} enabled; runtime service account has access")),
+                        Some(true) => r.pass(label, format!("{ver_label} enabled; runtime service account has access")),
                         _ => r.warn(
                             label,
-                            format!("{version} enabled; no secretAccessor grant for the runtime service account on the secret yet"),
+                            format!("{ver_label} enabled; no secretAccessor grant for the runtime service account on the secret yet"),
                             "deploy grants roles/secretmanager.secretAccessor on the secret (the deployer needs secretmanager.secrets.setIamPolicy)".to_string(),
                         ),
                     }
                 }
-                Ok(v) => r.fail(label, format!("{version} is {:?}", v.state), "use an enabled version"),
+                Ok(Err(why)) => r.fail(label, why, "add or enable a secret version"),
                 Err(e) if is_not_found(&e)
                     && d.secrets.values().any(|m| secret_name == format!("projects/{}/secrets/{}", d.project, m.name)) =>
                 {

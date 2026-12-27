@@ -57,11 +57,32 @@ fn logical_lines(dockerfile: &str) -> Vec<String> {
 }
 
 fn substitute(s: &str, args: &BTreeMap<String, String>) -> String {
+    // Replace longest keys first so `$NODE` cannot corrupt `$NODE_TAG`.
+    let mut keys: Vec<(&String, &String)> = args.iter().collect();
+    keys.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
     let mut out = s.to_string();
-    for (k, v) in args {
-        out = out
-            .replace(&format!("${{{k}}}"), v)
-            .replace(&format!("${k}"), v);
+    for (k, v) in keys {
+        out = out.replace(&format!("${{{k}}}"), v);
+        // Only replace `$KEY` when not immediately followed by an identifier character.
+        let pat = format!("${k}");
+        let mut replaced = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(idx) = rest.find(&pat) {
+            replaced.push_str(&rest[..idx]);
+            let after = &rest[idx + pat.len()..];
+            let boundary = !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if boundary {
+                replaced.push_str(v);
+            } else {
+                replaced.push_str(&pat);
+            }
+            rest = after;
+        }
+        replaced.push_str(rest);
+        out = replaced;
     }
     out
 }
@@ -332,6 +353,8 @@ FROM scratch
                 "ghcr.io/acme/tools:1.2"
             ]
         );
+        let prefix_df = "ARG NODE=22\nARG NODE_TAG=22-alpine\nFROM node:$NODE_TAG\n";
+        assert_eq!(dockerfile_bases(prefix_df), ["node:22-alpine"]);
     }
 
     #[test]

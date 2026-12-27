@@ -206,7 +206,8 @@ impl App {
     }
 
     fn searching(&self) -> bool {
-        !self.query.trim().is_empty()
+        let q = self.query.trim();
+        q.chars().count() >= 2 || q.chars().any(|c| c.is_ascii_digit())
     }
 
     fn filtering(&self) -> bool {
@@ -238,6 +239,10 @@ impl App {
         let i = keep
             .and_then(|k| self.visible.iter().position(|v| *v == k))
             .unwrap_or(0);
+        let new_node = self.visible.get(i).copied();
+        if new_node != keep {
+            self.scroll = 0;
+        }
         self.list.select((!self.visible.is_empty()).then_some(i));
     }
 
@@ -284,7 +289,9 @@ impl App {
         self.list.select(Some(i));
     }
 
-    /// Selects the node of `path`, unfolding its parents.
+    /// Selects the node of `path`, unfolding its parents. Keeps `only_file`
+    /// active if the target node is in the file; clears it otherwise so the
+    /// target is visible.
     pub fn go_to(&mut self, path: &str) -> bool {
         let Some(id) = self
             .nodes
@@ -299,7 +306,9 @@ impl App {
             p = self.nodes[x].parent;
         }
         self.query.clear();
-        self.only_file = false;
+        if self.only_file && !self.in_file(id) {
+            self.only_file = false;
+        }
         self.reading = false;
         self.refresh();
         if let Some(i) = self.visible.iter().position(|v| *v == id) {
@@ -313,6 +322,10 @@ impl App {
             return;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(k.code, KeyCode::Char('c')) && ctrl {
+            self.quit = true;
+            return;
+        }
         if self.help {
             self.help = false;
             return;
@@ -342,7 +355,6 @@ impl App {
         // Either panel.
         match k.code {
             KeyCode::Char('q') => return self.quit = true,
-            KeyCode::Char('c') if ctrl => return self.quit = true,
             KeyCode::Char('?') => return self.help = true,
             KeyCode::Char('/') => {
                 self.reading = false;
@@ -472,9 +484,21 @@ impl App {
         }
     }
 
-    /// Selects the next key with a validation error.
+    /// Selects the next key with a validation error (or the file overview
+    /// node when `runway.yaml` itself failed to parse).
     fn next_problem(&mut self) {
         let Some(f) = &self.file else { return };
+        if f.error.is_some()
+            && let Some(file_id) = (0..self.nodes.len()).find(|id| self.is_file_node(*id))
+        {
+            self.query.clear();
+            self.reading = false;
+            self.refresh();
+            if let Some(i) = self.visible.iter().position(|v| *v == file_id) {
+                self.select(i);
+            }
+            return;
+        }
         let ids: Vec<usize> = (0..self.nodes.len())
             .filter(|id| {
                 self.nodes[*id]
@@ -1175,14 +1199,14 @@ impl App {
             t.fg(t.dim),
         ));
         lines.push(Line::styled("  Any key closes this.", t.fg(t.dim)));
-        let area = centered(f.area(), 84, lines.len() as u16 + 2);
+        let area = centered(f.area(), 84, (lines.len() as u16 + 2).min(f.area().height));
         f.render_widget(Clear, area);
         f.render_widget(
-            Paragraph::new(lines).block(
+            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                 Block::bordered()
                     .border_type(BorderType::Rounded)
                     .border_style(t.fg(t.violet))
-                    .title(Span::styled(" Keys ", t.heading())),
+                    .title(Span::styled(" Keys (any key closes) ", t.heading())),
             ),
             area,
         );

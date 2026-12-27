@@ -130,7 +130,7 @@ pub fn run(ctx: &Context, args: DescribeArgs) -> Result<()> {
                         println!("{}", ascii_with(w, p));
                     }
                 }
-                if !args.diagram_only || w.is_job() {
+                if !args.diagram_only {
                     print!("{}", explanation_text(&explanation_of(w)));
                 }
                 if several {

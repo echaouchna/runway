@@ -52,15 +52,19 @@ pub(crate) fn one<'a>(
         [] => Err(crate::error::Error::config(
             "no service selected (jobs have no URL or traffic)",
         )),
-        many => Err(crate::error::Error::config(format!(
-            "this stage has several {}: choose one with --only ({})",
-            if jobs {
-                "services and jobs"
-            } else {
-                "services"
-            },
-            many.iter().map(|d| d.name()).collect::<Vec<_>>().join(", ")
-        ))),
+        many => {
+            let has_svc = many.iter().any(|d| !d.is_job());
+            let has_job = many.iter().any(|d| d.is_job());
+            let kind = match (has_svc, has_job) {
+                (true, true) => "services and jobs",
+                (false, true) => "jobs",
+                _ => "services",
+            };
+            Err(crate::error::Error::config(format!(
+                "this stage has several {kind}: choose one with --only ({})",
+                many.iter().map(|d| d.name()).collect::<Vec<_>>().join(", ")
+            )))
+        }
     }
 }
 

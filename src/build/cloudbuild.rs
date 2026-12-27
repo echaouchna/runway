@@ -166,9 +166,8 @@ pub fn build_request(inp: &BuildInputs<'_>, generation: i64) -> Build {
         )
         .set_steps([build_step(&inp.config.strategy, &tagged)])
         .set_images([tagged])
-        .set_service_account(format!(
-            "projects/{}/serviceAccounts/{}",
-            inp.project, inp.config.build_service_account
+        .set_service_account(naming::service_account_resource(
+            &inp.config.build_service_account,
         ))
         .set_options(BuildOptions::new().set_logging(LoggingMode::CloudLoggingOnly))
         .set_timeout(
@@ -278,10 +277,12 @@ impl Builder<'_> {
                 }
                 Err(e) if is_ambiguous(&e) => {
                     // The build may have been created: look before resubmitting.
+                    // With `--force-build`, only attach to an in-flight build so
+                    // an old completed build of the same source is never reused.
                     self.progress.warn(format!(
                         "build submission outcome unknown ({e}); checking for an existing build"
                     ));
-                    if let Some(b) = self.find_build(inp, false).await? {
+                    if let Some(b) = self.find_build(inp, inp.force).await? {
                         return Ok(b.id);
                     }
                     if attempt >= 2 {
@@ -330,18 +331,26 @@ impl Builder<'_> {
 
         // Compress (CPU, all cores) while looking for an in-flight build of the
         // same source (network); the archive is simply dropped if one exists.
+        // Skip the list_builds lookup altogether when `--force-build` is set.
         let source = inp.source.clone();
         let compress = tokio::task::spawn_blocking(move || package::compress(&source));
-        let (in_flight, archive) = tokio::join!(self.find_build(inp, true), compress);
+        let in_flight_fut = async {
+            if inp.force {
+                Ok(None)
+            } else {
+                self.find_build(inp, true).await
+            }
+        };
+        let (in_flight, archive) = tokio::join!(in_flight_fut, compress);
         let build_id = match in_flight? {
-            Some(b) if !inp.force => {
+            Some(b) => {
                 self.progress.info(format!(
                     "attaching to in-flight build {} of the same source",
                     b.id
                 ));
                 b.id
             }
-            _ => {
+            None => {
                 let archive = archive
                     .map_err(|e| Error::internal(format!("compression task failed: {e}")))??;
                 let object = naming::source_object(inp.app, &inp.source.sha256);
@@ -407,7 +416,7 @@ impl Builder<'_> {
                 last_status = status;
             }
             if is_terminal(&b.status) {
-                return self.finish(b, tagged, name).await;
+                return self.finish(b, tagged, name, inp.project).await;
             }
             match poller.wait().await {
                 Tick::Continue => {}
@@ -450,7 +459,13 @@ impl Builder<'_> {
         e
     }
 
-    async fn finish(&self, b: Build, tagged: &str, name: &str) -> Result<BuiltImage> {
+    async fn finish(
+        &self,
+        b: Build,
+        tagged: &str,
+        name: &str,
+        fallback_project: &str,
+    ) -> Result<BuiltImage> {
         if b.status == build::Status::Success {
             let digest = b
                 .results
@@ -496,14 +511,35 @@ impl Builder<'_> {
             ));
         }
         if let Some(lg) = self.logging {
-            match logging::fetch(lg, &b.project_id, &logging::build_filter(&b.id), 30).await {
+            let log_project = if b.project_id.is_empty() {
+                fallback_project
+            } else {
+                &b.project_id
+            };
+            let filter = logging::build_filter(&b.id);
+            let mut res = logging::fetch(lg, log_project, &filter, 30).await;
+            if matches!(&res, Ok(lines) if lines.is_empty()) {
+                // Cloud Logging can trail build completion by a couple of seconds.
+                let _ = crate::poll::sleep_or_cancel(
+                    std::time::Duration::from_secs(2),
+                    "waiting for build logs",
+                )
+                .await;
+                res = logging::fetch(lg, log_project, &filter, 30).await;
+            }
+            match res {
                 Ok(lines) if !lines.is_empty() => {
                     msg.push_str("\n  last build log lines:");
                     for l in lines {
                         msg.push_str(&format!("\n    {}", l.message));
                     }
                 }
-                _ => {}
+                Ok(_) => {
+                    msg.push_str("\n  (no build log lines available yet in Cloud Logging)");
+                }
+                Err(e) => {
+                    msg.push_str(&format!("\n  (could not fetch build logs: {})", e.message));
+                }
             }
         }
         // FAILURE means the build itself failed (not retryable); infrastructure
@@ -511,15 +547,16 @@ impl Builder<'_> {
         // Failures caused by permissions that may still be propagating (fresh
         // build service account or grants) are retryable, like infrastructure errors.
         use google_cloud_build_v1::model::build::failure_info::FailureType;
-        let propagation = b.failure_info.as_ref().is_some_and(|f| {
-            matches!(
-                f.r#type,
+        let failure_type = b.failure_info.as_ref().map(|f| &f.r#type);
+        let propagation = matches!(
+            failure_type,
+            Some(
                 FailureType::FetchSourceFailed
                     | FailureType::PushFailed
                     | FailureType::PushNotAuthorized
                     | FailureType::LoggingFailure
             )
-        });
+        );
         let kind = match b.status {
             build::Status::Timeout => ErrorKind::Timeout,
             build::Status::InternalError | build::Status::Expired => ErrorKind::Internal,
@@ -527,14 +564,42 @@ impl Builder<'_> {
             _ => ErrorKind::Build,
         };
         let mut e = Error::new(kind, msg);
+        if b.status == build::Status::Timeout {
+            e = e
+                .permanent()
+                .hint("increase `--build-timeout` if the build legitimately needs more time");
+        }
         if !b.log_url.is_empty() {
             e = e.hint(format!("full build logs: {}", b.log_url));
         }
-        if b.status_detail.contains("permission") || b.status_detail.contains("denied") {
-            e = e.hint(format!(
-                "check the build service account's roles ({}/permissions/)",
-                crate::DOCS_URL
-            ));
+        match failure_type {
+            Some(FailureType::PushNotAuthorized) => {
+                e = e.hint(
+                    "grant the build service account `roles/artifactregistry.writer` on the Artifact Registry repository",
+                );
+            }
+            Some(FailureType::FetchSourceFailed) => {
+                e = e.hint(
+                    "grant the build service account `roles/storage.objectViewer` on the source bucket",
+                );
+            }
+            Some(FailureType::LoggingFailure) => {
+                e = e.hint(
+                    "grant the build service account `roles/logging.logWriter` on the build project",
+                );
+            }
+            _ => {
+                let detail_lower = b.status_detail.to_ascii_lowercase();
+                if detail_lower.contains("permission")
+                    || detail_lower.contains("denied")
+                    || detail_lower.contains("forbidden")
+                {
+                    e = e.hint(format!(
+                        "check the build service account's roles ({}/permissions/)",
+                        crate::DOCS_URL
+                    ));
+                }
+            }
         }
         Err(e)
     }

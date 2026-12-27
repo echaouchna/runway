@@ -517,7 +517,9 @@ pub fn diff(
     for (k, before) in observed {
         // Labels set by others are kept. runway annotations that stay are in
         // the desired state (see `gcp::run::spec_for_live`); others go.
-        if desired.contains_key(k) || k.starts_with("labels.") {
+        // Cloud Run auto-selects `execution_environment` (e.g. gen2 for volumes
+        // or VPC); when runway.yaml omits it, do not report a phantom removal.
+        if desired.contains_key(k) || k.starts_with("labels.") || k == "execution_environment" {
             continue;
         }
         out.push(FieldChange {
@@ -857,6 +859,12 @@ pub fn render_stack_text(p: &StackPlan) -> String {
         p.project,
         p.region
     );
+    if !p.remote_inspected && p.services.is_empty() {
+        s.push_str(&format!(
+            "{}\n",
+            c.yellow("Remote state was NOT inspected (offline); desired state only, no live diff.")
+        ));
+    }
     for svc in &p.services {
         let body = render_body(svc);
         s.push('\n');
@@ -1450,5 +1458,15 @@ mod tests {
         assert!(text.contains("NOT an exact preview"));
         assert!(text.contains("+ create hello-dev"));
         assert!(plan.has_changes());
+    }
+
+    #[test]
+    fn diff_ignores_unmanaged_execution_environment() {
+        let observed = BTreeMap::from([
+            ("cpu".into(), "1".into()),
+            ("execution_environment".into(), "gen2".into()),
+        ]);
+        let desired = BTreeMap::from([("cpu".into(), "1".into())]);
+        assert!(diff(&observed, &desired).is_empty());
     }
 }

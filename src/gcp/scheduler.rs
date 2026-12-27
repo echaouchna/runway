@@ -184,7 +184,8 @@ pub fn flat(j: &Job) -> BTreeMap<String, String> {
         m.insert("auth".into(), auth);
         for (k, v) in &t.headers {
             // Cloud Scheduler adds its own headers (User-Agent and others).
-            if !k.eq_ignore_ascii_case("user-agent") && !k.starts_with("X-CloudScheduler") {
+            let lower = k.to_ascii_lowercase();
+            if lower != "user-agent" && !lower.starts_with("x-cloudscheduler") {
                 m.insert(format!("headers.{k}"), v.clone());
             }
         }
@@ -204,11 +205,15 @@ pub fn desired_flat(job: &Job, paused: bool) -> BTreeMap<String, String> {
     m
 }
 
+const SCHEDULER_HINT: &str = "the deployer needs Cloud Scheduler permissions (roles/cloudscheduler.admin) and iam.serviceAccounts.actAs on the scheduler account";
+
 pub async fn get(client: &CloudScheduler, name: &str) -> Result<Option<Job>> {
     match client.get_job().set_name(name).send().await {
         Ok(j) => Ok(Some(j)),
         Err(e) if is_not_found(&e) => Ok(None),
-        Err(e) => Err(api_error(e, &format!("reading Cloud Scheduler job {name}"))),
+        Err(e) => {
+            Err(api_error(e, &format!("reading Cloud Scheduler job {name}")).hint(SCHEDULER_HINT))
+        }
     }
 }
 
@@ -233,10 +238,10 @@ pub async fn list_owned(
             // Without the Cloud Scheduler API there can be no scheduler job.
             Err(e) if is_not_found(&e) || crate::gcp::is_service_disabled(&e) => return Ok(out),
             Err(e) => {
-                return Err(api_error(
-                    e,
-                    &format!("listing Cloud Scheduler jobs in {parent}"),
-                ));
+                return Err(
+                    api_error(e, &format!("listing Cloud Scheduler jobs in {parent}"))
+                        .hint(SCHEDULER_HINT),
+                );
             }
         };
         out.extend(resp.jobs.into_iter().filter(|j| owned(j, app, stage)));
@@ -262,7 +267,9 @@ pub async fn apply(
             .set_job(desired)
             .send()
             .await
-            .map_err(|e| api_error(e, &format!("updating Cloud Scheduler job {name}")))?
+            .map_err(|e| {
+                api_error(e, &format!("updating Cloud Scheduler job {name}")).hint(SCHEDULER_HINT)
+            })?
     } else {
         client
             .create_job()
@@ -270,7 +277,9 @@ pub async fn apply(
             .set_job(desired)
             .send()
             .await
-            .map_err(|e| api_error(e, &format!("creating Cloud Scheduler job {name}")))?
+            .map_err(|e| {
+                api_error(e, &format!("creating Cloud Scheduler job {name}")).hint(SCHEDULER_HINT)
+            })?
     };
     let is_paused = job.state == job::State::Paused;
     let job = match (paused, is_paused) {
@@ -279,13 +288,17 @@ pub async fn apply(
             .set_name(&name)
             .send()
             .await
-            .map_err(|e| api_error(e, &format!("pausing Cloud Scheduler job {name}")))?,
+            .map_err(|e| {
+                api_error(e, &format!("pausing Cloud Scheduler job {name}")).hint(SCHEDULER_HINT)
+            })?,
         (false, true) => client
             .resume_job()
             .set_name(&name)
             .send()
             .await
-            .map_err(|e| api_error(e, &format!("resuming Cloud Scheduler job {name}")))?,
+            .map_err(|e| {
+                api_error(e, &format!("resuming Cloud Scheduler job {name}")).hint(SCHEDULER_HINT)
+            })?,
         _ => job,
     };
     Ok(job)
@@ -328,10 +341,9 @@ pub async fn delete(client: &CloudScheduler, name: &str) -> Result<bool> {
     match client.delete_job().set_name(name).send().await {
         Ok(_) => Ok(true),
         Err(e) if is_not_found(&e) => Ok(false),
-        Err(e) => Err(api_error(
-            e,
-            &format!("deleting Cloud Scheduler job {name}"),
-        )),
+        Err(e) => {
+            Err(api_error(e, &format!("deleting Cloud Scheduler job {name}")).hint(SCHEDULER_HINT))
+        }
     }
 }
 

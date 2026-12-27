@@ -149,8 +149,12 @@ pub fn validate_registry(r: &str) -> Result<(), String> {
             && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
     let host_ok = !host.is_empty() && host.len() <= 253 && host.split('.').all(label_ok);
-    let port_ok =
-        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.parse::<u16>().is_ok_and(|n| n > 0));
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty()
+            && p.len() <= 5
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
     if host_ok && port_ok {
         Ok(())
     } else {

@@ -166,7 +166,9 @@ By default you provide the project-level infrastructure and runway checks it
 APIs (`provider.enable_apis`), the Artifact Registry repository, build source
 bucket and build service account (`provider.create_build_resources`), other
 buckets (`buckets:`), and the runtime service account with its grants
-(`service.identity`). runway never deletes any of them. Keys written
+(`service.identity`). runway never deletes shared infrastructure or data; on
+`undeploy`, it only deletes the runtime service account if runway created it
+for that app and stage and nothing else runs as it. Keys written
 `service.…` work the same in `services.<name>.…`, `jobs.<name>.…` and
 `defaults.…`.
 
@@ -190,7 +192,7 @@ buckets (`buckets:`), and the runtime service account with its grants
 | APIs (if `enable_apis`)                                             | enabled if missing, never disabled |
 | Buckets in `buckets:` and the build source bucket                   | created if missing; uniform access, public access prevention, labels and declared lifecycle/versioning/storage class kept in line; never deleted |
 | Artifact Registry repository and build service account (if `create_build_resources`) | created if missing, never deleted |
-| Runtime service account (if `identity.create`)                      | created if missing, never deleted |
+| Runtime service account (if `identity.create`)                      | created if missing; deleted on `undeploy` only if runway created it for this app and stage and nothing else uses it |
 | Roles of the runtime service account (`identity.roles`)             | added if missing; unlisted ones removed if runway created the account, else only those runway granted ([Removing access](configuration.md#removing-access)) |
 | Tag bindings on the service (`tags`)                                 | added if missing; tags bound directly to the service that are not listed are removed |
 | Adders of secrets runway created (`adders`)                          | added if missing; unlisted ones removed |
