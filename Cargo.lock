@@ -3034,7 +3034,7 @@ dependencies = [
  "gzp",
  "http",
  "ignore",
- "jiff 0.2.46",
+ "jiff 1.1.0",
  "predicates",
  "ratatui",
  "reqwest",
